@@ -87,6 +87,18 @@ def restore(remote, month, destination, news_only=False):
     return destination
 
 
+def prune_old_revisions(remote, month, keep):
+    revisions = joined(remote, f"{key(month)}/revisions")
+    try:
+        names = rclone("lsf", "--dirs-only", revisions).stdout.decode().splitlines()
+        for entry in names:
+            name = entry.rstrip("/")
+            if re.fullmatch(r"[0-9a-f]{64}", name) and name not in keep:
+                rclone("purge", f"{revisions}/{name}")
+    except subprocess.CalledProcessError:
+        print("Publication verified. Expired monthly revisions could not be removed.", flush=True)
+
+
 class Checkpoints:
     def __init__(self, remote, local, snapshot):
         self.remote = joined(remote, f"pending/{snapshot}")
@@ -103,6 +115,8 @@ class Checkpoints:
         return default if value is None else value
 
     def cleanup(self):
+        if remote_json(f"{self.remote}/universe.json") is None:
+            return
         try:
             rclone("purge", self.remote)
         except subprocess.CalledProcessError:
@@ -280,11 +294,13 @@ def begin(args, started, trading_day, month, snapshot, done_path):
             write_json(bundle / name, value)
         manifest["supplemental"] = {name: file_hash(bundle/name) for name in ("news.json","news_coverage.json","run.json")}
         write_json(bundle / "manifest.json", manifest)
+        previous_revision = file_hash(previous / "manifest.json") if previous else None
         revision = publish(bundle, args.remote)
         rclone("copyto", bundle / "run.json", done_path)
         if remote_json(done_path) != read_json(bundle / "run.json"):
             raise RuntimeError("Private Drive run receipt did not verify")
         state.cleanup()
+        prune_old_revisions(args.remote, month, {revision, previous_revision})
         save_summary(args, receipt)
         print(f"Private Drive verified revision {revision}", flush=True)
 

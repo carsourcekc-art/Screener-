@@ -37,8 +37,11 @@ def archive_news(existing, incoming):
     daily = Counter((s["symbol"], s["day"]) for s in kept if s["significance"] == "ordinary")
     for story in sorted(incoming, key=lambda s: (priority(s["title"]), s["published"]), reverse=True):
         similar = by_symbol.setdefault(story["symbol"], [])
+        numbers = re.findall(r"\b\d+(?:[.,]\d+)*%?", story["title"])
         if any(old["source_id"] == story["source_id"] or
-               (old["day"] == story["day"] and same_story(old, story)) for old in similar):
+               (old["day"] == story["day"] and
+                re.findall(r"\b\d+(?:[.,]\d+)*%?", old["title"]) == numbers and
+                same_story(old, story)) for old in similar):
             continue
         key = (story["symbol"], story["day"])
         if story["significance"] == "ordinary" and daily[key] >= 20:

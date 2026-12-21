@@ -1,6 +1,6 @@
 # Daily TradingView Screener
 
-## [Screener runs](../../actions)
+## [Screener runs](https://github.com/carsourcekc-art/Screener-/actions)
 
 Manual TradingView check, recovery, intentional extra snapshots, progress, and run history.
 
@@ -14,7 +14,7 @@ The automated schedule uses 8:30 PM and 9:45 PM Central on weekdays. Market holi
 
 TradingView is the source. The collector keeps the existing universe exclusions, includes qualifying OTC common shares, and follows the existing batch sizes for stocks and headlines. An HTTP access denial or rate limit stops the affected collection. A partial capture is recoverable through private Drive checkpoints. Successful runs append one daily snapshot to the canonical set and keep explicit manual snapshots independently.
 
-The Python package writes stock CSV first, validates the Parquet conversion, uploads and verifies the full revision, and writes the current pointer last. Dates with identical retries keep the same snapshot ID. The unresolved cap records have their own file. Market cap boundaries are $50M, $300M, $2B, $10B, and $200B. Captures carry a market cap quality flag and retain the original time. The rolling news counts use previously collected archives and first capture times.
+The Python package writes stock CSV first, validates the Parquet conversion, uploads and verifies the full revision, and writes the current pointer last. It retains the active and previous verified revision after publication. Dates with identical retries keep the same snapshot ID. The unresolved cap records have their own file. Market cap boundaries are $50M, $300M, $2B, $10B, and $200B. Captures carry a market cap quality flag and retain the original time. The rolling news counts use previously collected archives and first capture times.
 
 Use Python 3.12 with the dependencies in requirements.txt. Run unit tests with `python -m unittest -v`. Run a limited live check with `python run_daily.py --smoke`.
 
