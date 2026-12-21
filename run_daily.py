@@ -14,6 +14,7 @@ from urllib.error import URLError
 import pandas_market_calendars as calendars
 import pyarrow as pa
 
+from archive_github import archive_bundle, check_archive
 from catalysts import archive_news, counts, event_returns
 from monthly import CENTRAL, file_hash, prepare_month, trading_date
 from publish import publish, rclone
@@ -219,6 +220,7 @@ def live_run(args):
         return
     if not args.remote or not args.remote.endswith((":daily", "/daily")):
         raise RuntimeError("Configure the private TradingView Drive remote with a separate daily folder.")
+    check_archive(args.archive_repo)
     rclone("lsd", args.remote.rsplit(":", 1)[0] + ":")
     month = trading_day.replace(day=1)
     daily_id = trading_day.isoformat()
@@ -226,7 +228,8 @@ def live_run(args):
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", snapshot):
         raise ValueError("Invalid run ID")
     done_path = joined(args.remote, f"runs/{snapshot}.json")
-    if remote_json(done_path):
+    previous_receipt = remote_json(done_path)
+    if previous_receipt and previous_receipt.get("github_parquet"):
         print(f"Verified run already saved for {snapshot}.")
         return
     begin(args, started, trading_day, month, snapshot, done_path)
@@ -240,10 +243,8 @@ def begin(args, started, trading_day, month, snapshot, done_path):
         previous = restore(args.remote, month, path / "previous")
         old_run = read_json(previous / "run.json") if previous else None
         if old_run and old_run["snapshot_id"] == snapshot:
-            rclone("copyto", previous / "run.json", done_path)
-            if remote_json(done_path) != old_run:
-                raise RuntimeError("Recovered receipt could not be read back")
-            save_summary(args, old_run)
+            verified = publish_receipt(args, previous, old_run, done_path)
+            save_summary(args, verified)
             state.cleanup()
             return
         universe = state.read("universe", None)
@@ -344,13 +345,23 @@ def begin(args, started, trading_day, month, snapshot, done_path):
         write_json(bundle / "manifest.json", manifest)
         previous_revision = file_hash(previous / "manifest.json") if previous else None
         revision = publish(bundle, args.remote)
-        rclone("copyto", bundle / "run.json", done_path)
-        if remote_json(done_path) != read_json(bundle / "run.json"):
-            raise RuntimeError("Private Drive run receipt did not verify")
+        verified = publish_receipt(args, bundle, read_json(bundle / "run.json"), done_path)
         state.cleanup()
         prune_old_revisions(args.remote, month, {revision, previous_revision})
-        save_summary(args, receipt)
+        save_summary(args, verified)
         print(f"Private Drive verified revision {revision}", flush=True)
+
+
+def publish_receipt(args, bundle, receipt, remote_path):
+    """Record success after both required destinations have verified."""
+    if repo := getattr(args, "archive_repo", None):
+        receipt["github_parquet"] = archive_bundle(bundle, repo)
+    verified = bundle.parent / "verified_run.json"
+    write_json(verified, receipt)
+    rclone("copyto", "--ignore-times", verified, remote_path)
+    if remote_json(remote_path) != receipt:
+        raise RuntimeError("Private Drive run receipt did not verify")
+    return receipt
 
 
 def save_summary(args, receipt):
@@ -359,6 +370,8 @@ def save_summary(args, receipt):
             out.write(f"\n## TradingView {receipt['trading_date']}\n\n")
             out.write(f"Stocks {receipt['ticker_count']} | Runtime {receipt['runtime_seconds']} seconds | Private Drive verified\n\n")
             out.write(f"Market caps {receipt['cap_counts']} | News {receipt['news_coverage']}\n\n")
+            if receipt.get("github_parquet"):
+                out.write("Private GitHub Parquet verified.\n\n")
             blanks = sorted(field for field, count in receipt["field_coverage"].items() if count == 0)
             out.write(f"Empty fields ({len(blanks)}) {', '.join(blanks)}\n")
             if receipt.get("news_http_stop"):
@@ -368,6 +381,7 @@ def save_summary(args, receipt):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--remote")
+    parser.add_argument("--archive-repo")
     parser.add_argument("--mode", default="primary", choices=("primary", "backup", "recovery", "manual_snapshot"))
     parser.add_argument("--run-id", default="manual")
     parser.add_argument("--summary", type=Path)

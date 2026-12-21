@@ -19,3 +19,5 @@ The Python package writes stock CSV first, validates the Parquet conversion, upl
 Use Python 3.12 with the dependencies in requirements.txt. Run unit tests with `python -m unittest -v`. Run a limited live check with `python run_daily.py --smoke`.
 
 The production workflow requires a public code repository for free standard runners, a private rclone remote in `SCREENER_DRIVE_RCLONE_CONFIG`, and the private root folder ID in `SCREENER_DRIVE_ROOT_FOLDER`. Set `DAILY_SCREENER_ENABLED` to `true` after the unattended Drive test succeeds. The workflow keeps datasets and credentials out of the repository and Actions artifacts. A candidate field remains blank when it cannot be verified or calculated from reliable inputs.
+
+The monthly Parquet release requires `SCREENER_ARCHIVE_REPO` and a credential with contents write access to that private archive in `SCREENER_ARCHIVE_GITHUB_TOKEN`. The workflow rejects a public archive destination. It uses one release per month and verifies every Parquet download against the same manifest used for Google Drive. The daily completion receipt includes the verified release details and is saved only after both destinations verify.

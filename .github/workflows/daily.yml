@@ -53,11 +53,17 @@ jobs:
         env:
           CONFIG: ${{ secrets.SCREENER_DRIVE_RCLONE_CONFIG }}
           ROOT_FOLDER: ${{ secrets.SCREENER_DRIVE_ROOT_FOLDER }}
+          ARCHIVE_REPO: ${{ secrets.SCREENER_ARCHIVE_REPO }}
+          GH_TOKEN: ${{ secrets.SCREENER_ARCHIVE_GITHUB_TOKEN }}
           MODE: ${{ inputs.mode || (github.event.schedule == '45 21 * * 1-5' && 'backup' || 'primary') }}
         run: |
           set -euo pipefail
           if [[ -z "$CONFIG" || -z "$ROOT_FOLDER" ]]; then
             echo "::error::GitHub runner is missing the private Drive configuration."
+            exit 1
+          fi
+          if [[ -z "$GH_TOKEN" || -z "$ARCHIVE_REPO" ]]; then
+            echo "::error::GitHub runner is missing the private Parquet archive configuration."
             exit 1
           fi
           umask 077
@@ -68,4 +74,4 @@ jobs:
           export RCLONE_CONFIG="$config"
           export RCLONE_DRIVE_ROOT_FOLDER_ID="$ROOT_FOLDER"
           python run_daily.py --remote screener:daily --mode "$MODE" \
-            --run-id "$GITHUB_RUN_ID" --summary "$GITHUB_STEP_SUMMARY"
+            --archive-repo "$ARCHIVE_REPO" --run-id "$GITHUB_RUN_ID" --summary "$GITHUB_STEP_SUMMARY"
