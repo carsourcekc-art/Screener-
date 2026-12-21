@@ -1,0 +1,330 @@
+"""Run, resume and publish the daily TradingView stock and headline capture."""
+import argparse
+from collections import Counter
+import csv
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, ROUND_HALF_EVEN, localcontext
+import json
+from pathlib import Path
+import re
+import subprocess
+from urllib.error import URLError
+
+import pandas_market_calendars as calendars
+import pyarrow as pa
+
+from catalysts import archive_news, counts
+from monthly import CENTRAL, file_hash, prepare_month, trading_date
+from publish import publish, rclone
+from source import (ADVANCED, FIELDS, capitalization, checked_scan, collect_news, collect_stocks,
+                    discover, market_summary, number, positive, probe_fields, report)
+
+TEXT = {"name", "description", "exchange", "sector", "industry", "type", "typespecs", "country"}
+LITE_ALIASES = {
+    "name": "ticker", "description": "company_name", "market_cap_basic": "market_cap",
+    "close[1]": "previous_close", "change|240": "performance_4_hours",
+    "price_52_week_high": "high_52_week", "price_52_week_low": "low_52_week",
+}
+EXTRA = ["atr_percent", "average_daily_dollar_volume", "distance_from_52_week_high",
+         "cash_to_debt", "cash_runway_months", "relative_strength_qqq", "relative_strength_sector",
+         "short_interest_change", "short_interest_report_date", "short_volume_ratio",
+         "insider_purchase_value", "insider_sale_value", "insider_net_buying_value", "institutional_ownership_change",
+         "shares_change_30d", "shares_change_90d", "shares_change_365d", "estimate_revision",
+         "free_cash_flow_margin_quarterly", "price_performance_since_catalyst"]
+COUNT_FIELDS = tuple(f"catalyst_{direction}_{days}d" for days in (7, 30, 60, 90) for direction in ("positive", "negative"))
+TYPES = {name: pa.string() for name in ("trading_date", "snapshot_id", "security_id", "collected_at", "market_cap_category",
+        "market_cap_quality", "capture_timing", "news_status", "type", "typespecs", "country", "is_primary")}
+TYPES.update({LITE_ALIASES.get(field, field): pa.string() if field in TEXT else pa.decimal128(34, 10) for field in FIELDS})
+TYPES.update({field: pa.decimal128(34, 10) for field in [*ADVANCED.values(), *EXTRA]})
+TYPES.update({field: pa.int32() for field in COUNT_FIELDS})
+
+
+def key(month):
+    return month.strftime("%Y-%m")
+
+
+def joined(base, suffix):
+    return base + ("" if base.endswith(":") else "/") + suffix
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def write_json(path, value):
+    target = path.with_suffix(".tmp")
+    target.write_text(json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    target.replace(path)
+
+
+def remote_json(path):
+    try:
+        return json.loads(rclone("cat", path).stdout)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode not in {3, 4}:
+            raise RuntimeError("Private Drive read failed") from None
+        return None
+
+
+def restore(remote, month, destination, news_only=False):
+    folder = joined(remote, key(month))
+    pointer = remote_json(f"{folder}/current.json")
+    if pointer is None:
+        return None
+    revision = pointer.get("revision", "")
+    if pointer.get("month") != month.strftime("%Y_%m") or not re.fullmatch(r"[0-9a-f]{64}", revision):
+        raise RuntimeError("Invalid monthly publication pointer")
+    origin = f"{folder}/revisions/{revision}"
+    if news_only:
+        return remote_json(f"{origin}/news.json")
+    rclone("copy", origin, destination)
+    if file_hash(destination / "manifest.json") != revision:
+        raise RuntimeError("Private Drive manifest did not match the publication pointer")
+    manifest = read_json(destination / "manifest.json")
+    for name, checksum in manifest["supplemental"].items():
+        if name not in {"news.json", "news_coverage.json", "run.json"} or file_hash(destination / name) != checksum:
+            raise RuntimeError("Private Drive supplemental files failed integrity verification")
+    return destination
+
+
+class Checkpoints:
+    def __init__(self, remote, local, snapshot):
+        self.remote = joined(remote, f"pending/{snapshot}")
+        self.local = local
+        local.mkdir()
+
+    def write(self, name, data):
+        local = self.local / f"{name}.json"
+        write_json(local, data)
+        rclone("copyto", "--ignore-times", local, f"{self.remote}/{name}.json")
+
+    def read(self, name, default):
+        value = remote_json(f"{self.remote}/{name}.json")
+        return default if value is None else value
+
+    def cleanup(self):
+        try:
+            rclone("purge", self.remote)
+        except subprocess.CalledProcessError:
+            print("The published data verified. Temporary recovery files remain.", flush=True)
+
+
+def value_for_csv(value, field_type):
+    if field_type == pa.string():
+        return (json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+                if isinstance(value, (list, dict)) else "" if value is None else str(value))
+    parsed = number(value)
+    if parsed is None:
+        return ""
+    if pa.types.is_integer(field_type):
+        return int(parsed)
+    with localcontext() as context:
+        context.prec = 40
+        return format(parsed.quantize(Decimal("0.0000000001"), rounding=ROUND_HALF_EVEN), "f")
+
+
+def metrics(row):
+    close = positive(number(row.get("close")))
+    debt = positive(number(row.get("total_debt")))
+    cash = number(row.get("cash_n_short_term_invest_fq"))
+    volume = number(row.get("average_volume_30d_calc"))
+    high = positive(number(row.get("price_52_week_high")))
+    atr = number(row.get("ATR"))
+    fcf = number(row.get("free_cash_flow_fq"))
+    revenue = positive(number(row.get("revenue_fq")))
+    return {
+        "atr_percent": 100 * atr / close if close and atr is not None else None,
+        "average_daily_dollar_volume": close * volume if close and volume is not None else None,
+        "distance_from_52_week_high": 100 * (close / high - 1) if close and high else None,
+        "cash_to_debt": cash / debt if cash is not None and debt else None,
+        "cash_runway_months": 3 * cash / -fcf if cash is not None and cash >= 0 and fcf is not None and fcf < 0 else None,
+        "free_cash_flow_margin_quarterly": 100 * fcf / revenue if revenue and fcf is not None else None,
+    }
+
+
+def create_stock_csv(path, trading_day, snapshot, timing, stocks, news, totals, market=None):
+    market = market or {}
+    qqq = number(market.get("indexes", {}).get("QQQ", {}).get("change"))
+    sector_changes = dict(market.get("sector_changes", {}))
+    caps = Counter()
+    coverage = Counter()
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=TYPES)
+        writer.writeheader()
+        for symbol, raw in stocks.items():
+            category, quality, amount = capitalization(raw)
+            caps[category or "Unresolved"] += 1
+            values = {LITE_ALIASES.get(field, field): raw.get(field) for field in FIELDS}
+            values.update({key: raw.get(key) for key in ("type", "typespecs", "country", "is_primary")})
+            values.update({output: raw.get(field) for field, output in ADVANCED.items()})
+            values.update(metrics(raw))
+            change = number(raw.get("change"))
+            for field, reference in (
+                ("relative_strength_qqq", qqq),
+                ("relative_strength_sector", number(sector_changes.get(raw.get("sector")))),
+            ):
+                if change is not None and reference is not None and reference > -100:
+                    values[field] = 100 * ((100 + change) / (100 + reference) - 1)
+            for price in ("open", "high", "low", "close", "previous_close", "premarket_close", "postmarket_close"):
+                if positive(number(values.get(price))) is None:
+                    values[price] = None
+            news_status = news.get(symbol, {}).get("status", "incomplete_collection")
+            values.update({field: totals.get(symbol, {}).get(field, 0) for field in COUNT_FIELDS})
+            values.update(trading_date=trading_day.isoformat(), snapshot_id=snapshot, security_id=symbol,
+                          collected_at=raw["observed_at"], market_cap_category=category, market_cap_quality=quality,
+                          market_cap=amount, capture_timing=timing, news_status=news_status)
+            prepared = {field: value_for_csv(values.get(field), kind) for field, kind in TYPES.items()}
+            coverage.update(field for field, value in prepared.items() if value != "")
+            writer.writerow(prepared)
+    return caps, {field: coverage[field] for field in TYPES}
+
+
+def live_run(args):
+    started = datetime.now(timezone.utc)
+    trading_day = trading_date(started)
+    calendar = calendars.get_calendar("NYSE")
+    if calendar.schedule(start_date=trading_day, end_date=trading_day).empty:
+        print(f"Market closed for {trading_day}.")
+        return
+    if not args.remote or not args.remote.endswith((":daily", "/daily")):
+        raise RuntimeError("Configure the private TradingView Drive remote with a separate daily folder.")
+    rclone("lsd", args.remote.rsplit(":", 1)[0] + ":")
+    month = trading_day.replace(day=1)
+    daily_id = trading_day.isoformat()
+    snapshot = f"{daily_id}-manual-{args.run_id}" if args.mode == "manual_snapshot" else daily_id
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", snapshot):
+        raise ValueError("Invalid run ID")
+    done_path = joined(args.remote, f"runs/{snapshot}.json")
+    if remote_json(done_path):
+        print(f"Verified run already saved for {snapshot}.")
+        return
+    begin(args, started, trading_day, month, snapshot, done_path)
+
+
+def begin(args, started, trading_day, month, snapshot, done_path):
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory() as temporary:
+        path = Path(temporary)
+        state = Checkpoints(args.remote, path / "state", snapshot)
+        previous = restore(args.remote, month, path / "previous")
+        old_run = read_json(previous / "run.json") if previous else None
+        if old_run and old_run["snapshot_id"] == snapshot:
+            rclone("copyto", previous / "run.json", done_path)
+            if remote_json(done_path) != old_run:
+                raise RuntimeError("Recovered receipt could not be read back")
+            save_summary(args, old_run)
+            state.cleanup()
+            return
+        universe = state.read("universe", None)
+        if universe is None:
+            tickers, reviewed, excluded = discover(report)
+            if not tickers:
+                raise RuntimeError("TradingView returned an empty eligible stock universe")
+            if old_run and len(tickers) < old_run["ticker_count"] * .75:
+                raise RuntimeError("Eligible universe fell more than 25 percent versus the previous saved run")
+            universe = {"tickers": tickers, "reviewed": reviewed, "excluded": excluded}
+            state.write("universe", universe)
+        tickers = universe["tickers"]
+        stocks = state.read("stocks", {})
+        advanced = state.read("validated_fields", None)
+        if advanced is None:
+            advanced = probe_fields("NASDAQ:AAPL")
+            state.write("validated_fields", advanced)
+        try:
+            collect_stocks(tickers, advanced, stocks, state.write)
+        except RuntimeError as exc:
+            if "Universe changed" in str(exc):
+                state.cleanup()
+            raise
+        news = state.read("news", {})
+        benchmark_symbols = ["AMEX:SPY", "NASDAQ:QQQ"]
+        blocked = collect_news([*tickers, *benchmark_symbols], news, state.write)
+        stats = Counter(news.get(symbol, {}).get("status", "incomplete_collection") for symbol in tickers)
+        if blocked or stats["failed_request"] or stats["incomplete_collection"]:
+            print(f"Incomplete news {dict(stats)}; provider status {blocked or 'request errors'}. Private checkpoints saved.")
+            raise RuntimeError("News collection requires recovery before publication")
+        if not any(positive(number(row.get("close"))) for row in stocks.values()):
+            raise RuntimeError("TradingView returned no usable regular session prices")
+        incoming = [story for value in news.values() for story in value["articles"]]
+        previous_news = read_json(previous / "news.json") if previous else []
+        previous_cover = read_json(previous / "news_coverage.json") if previous else {}
+        rolling = []
+        earlier_month = month - timedelta(days=1)
+        while earlier_month >= trading_day - timedelta(days=90):
+            rolling[:0] = restore(args.remote, earlier_month, path / "unused", news_only=True) or []
+            earlier_month = earlier_month.replace(day=1) - timedelta(days=1)
+        all_news = archive_news([*rolling, *previous_news], incoming)
+        current = all_news[len(rolling):]
+        end = datetime.now(timezone.utc)
+        totals = counts(all_news, end)
+        is_delayed = args.mode in {"backup", "recovery"} or started.astimezone(CENTRAL).date() != trading_day
+        timing = "delayed" if is_delayed else "as_collected"
+        if args.mode == "manual_snapshot":
+            timing = "manual"
+        market = market_summary(stocks)
+        caps, coverage = create_stock_csv(path / "snapshot.csv", trading_day, snapshot, timing, stocks, news, totals, market)
+        market["headlines"] = sorted([story for story in incoming if story["symbol"] in benchmark_symbols],
+                                     key=lambda story: story["published"], reverse=True)[:3]
+        receipt = dict(snapshot_id=snapshot, trading_date=trading_day.isoformat(), started_at=started.isoformat(),
+            finished_at=end.isoformat(), runtime_seconds=round((end-started).total_seconds()),
+            ticker_count=len(tickers), cap_counts=dict(caps), news_coverage=dict(stats), news_articles=len(current),
+            major_articles=sum(story["significance"] == "major" for story in current),
+            news_history_earliest=min((story["published"] for story in [*rolling, *current]), default=None),
+            news_history_complete=False, news_http_stop=blocked, field_coverage=coverage, market=market,
+            unsupported_field_candidates=sorted(set(ADVANCED) - set(advanced)), discovery=universe["reviewed"],
+            excluded=universe["excluded"])
+        bundle = path / "bundle"
+        manifest = prepare_month(path/"snapshot.csv", tickers, TYPES, bundle, previous)
+        previous_cover[snapshot] = {symbol: news.get(symbol, {}).get("status", "incomplete_collection") for symbol in tickers}
+        for name, value in {"news.json":current, "news_coverage.json":previous_cover, "run.json":receipt}.items():
+            write_json(bundle / name, value)
+        manifest["supplemental"] = {name: file_hash(bundle/name) for name in ("news.json","news_coverage.json","run.json")}
+        write_json(bundle / "manifest.json", manifest)
+        revision = publish(bundle, args.remote)
+        rclone("copyto", bundle / "run.json", done_path)
+        if remote_json(done_path) != read_json(bundle / "run.json"):
+            raise RuntimeError("Private Drive run receipt did not verify")
+        state.cleanup()
+        save_summary(args, receipt)
+        print(f"Private Drive verified revision {revision}", flush=True)
+
+
+def save_summary(args, receipt):
+    if args.summary:
+        with args.summary.open("a", encoding="utf-8") as out:
+            out.write(f"\n## TradingView {receipt['trading_date']}\n\n")
+            out.write(f"Stocks {receipt['ticker_count']} | Runtime {receipt['runtime_seconds']} seconds | Private Drive verified\n\n")
+            out.write(f"Market caps {receipt['cap_counts']} | News {receipt['news_coverage']}\n\n")
+            blanks = sorted(field for field, count in receipt["field_coverage"].items() if count == 0)
+            out.write(f"Empty fields ({len(blanks)}) {', '.join(blanks)}\n")
+            if receipt.get("news_http_stop"):
+                out.write(f"\nTradingView news stopped with HTTP {receipt['news_http_stop']}. Coverage is incomplete.\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--remote")
+    parser.add_argument("--mode", default="primary", choices=("primary", "backup", "recovery", "manual_snapshot"))
+    parser.add_argument("--run-id", default="manual")
+    parser.add_argument("--summary", type=Path)
+    parser.add_argument("--smoke", action="store_true", help="Check four stock symbols and their headlines without publishing.")
+    args = parser.parse_args()
+    if args.smoke:
+        symbols = ["NASDAQ:AAPL", "NASDAQ:MSFT", "NYSE:IBM", "AMEX:SPY"]
+        stocks = checked_scan(["name", "close", "market_cap_basic"], symbols)
+        if set(stocks) != set(symbols):
+            raise RuntimeError("Expected stock symbols did not all return")
+        news = {}
+        blocked = collect_news(symbols, news, lambda *_: None)
+        print(json.dumps({"stocks":len(stocks), "news":dict(Counter(x["status"] for x in news.values())), "blocked":blocked}))
+        if blocked or any(x["status"] == "failed_request" for x in news.values()):
+            raise RuntimeError("TradingView headline test incomplete")
+        return
+    live_run(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (URLError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"Source or private storage request failed ({type(exc).__name__}): {getattr(exc, 'code', '') or getattr(exc, 'returncode', '') or getattr(exc, 'reason', '')}")
