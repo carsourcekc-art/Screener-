@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 import csv
+from hashlib import sha256
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 import json
@@ -13,7 +14,7 @@ from urllib.error import URLError
 import pandas_market_calendars as calendars
 import pyarrow as pa
 
-from catalysts import archive_news, counts
+from catalysts import archive_news, counts, event_returns
 from monthly import CENTRAL, file_hash, prepare_month, trading_date
 from publish import publish, rclone
 from source import (ADVANCED, FIELDS, capitalization, checked_scan, collect_news, collect_stocks,
@@ -66,7 +67,7 @@ def remote_json(path):
         return None
 
 
-def restore(remote, month, destination, news_only=False):
+def restore(remote, month, destination, supplemental_only=False):
     folder = joined(remote, key(month))
     pointer = remote_json(f"{folder}/current.json")
     if pointer is None:
@@ -75,14 +76,28 @@ def restore(remote, month, destination, news_only=False):
     if pointer.get("month") != month.strftime("%Y_%m") or not re.fullmatch(r"[0-9a-f]{64}", revision):
         raise RuntimeError("Invalid monthly publication pointer")
     origin = f"{folder}/revisions/{revision}"
-    if news_only:
-        return remote_json(f"{origin}/news.json")
+    if supplemental_only:
+        raw_manifest = rclone("cat", f"{origin}/manifest.json").stdout
+        if sha256(raw_manifest).hexdigest() != revision:
+            raise RuntimeError("Previous Drive news manifest did not match its pointer")
+        supplemental = json.loads(raw_manifest)["supplemental"]
+        records = {}
+        for name in ("news", "regular_closes", "news_coverage"):
+            filename = f"{name}.json"
+            if filename in supplemental:
+                data = rclone("cat", f"{origin}/{filename}").stdout
+                if sha256(data).hexdigest() != supplemental[filename]:
+                    raise RuntimeError(f"Previous Drive {filename} failed verification")
+                records[name] = json.loads(data)
+            else:
+                records[name] = None
+        return records
     rclone("copy", origin, destination)
     if file_hash(destination / "manifest.json") != revision:
         raise RuntimeError("Private Drive manifest did not match the publication pointer")
     manifest = read_json(destination / "manifest.json")
     for name, checksum in manifest["supplemental"].items():
-        if name not in {"news.json", "news_coverage.json", "run.json"} or file_hash(destination / name) != checksum:
+        if name not in {"news.json", "news_coverage.json", "regular_closes.json", "run.json"} or file_hash(destination / name) != checksum:
             raise RuntimeError("Private Drive supplemental files failed integrity verification")
     return destination
 
@@ -156,8 +171,9 @@ def metrics(row):
     }
 
 
-def create_stock_csv(path, trading_day, snapshot, timing, stocks, news, totals, market=None):
+def create_stock_csv(path, trading_day, snapshot, timing, stocks, news, totals, market=None, returns=None):
     market = market or {}
+    returns = returns or {}
     qqq = number(market.get("indexes", {}).get("QQQ", {}).get("change"))
     sector_changes = dict(market.get("sector_changes", {}))
     caps = Counter()
@@ -172,6 +188,7 @@ def create_stock_csv(path, trading_day, snapshot, timing, stocks, news, totals, 
             values.update({key: raw.get(key) for key in ("type", "typespecs", "country", "is_primary")})
             values.update({output: raw.get(field) for field, output in ADVANCED.items()})
             values.update(metrics(raw))
+            values["price_performance_since_catalyst"] = returns.get(symbol)
             change = number(raw.get("change"))
             for field, reference in (
                 ("relative_strength_qqq", qqq),
@@ -263,36 +280,67 @@ def begin(args, started, trading_day, month, snapshot, done_path):
         previous_news = read_json(previous / "news.json") if previous else []
         previous_cover = read_json(previous / "news_coverage.json") if previous else {}
         rolling = []
+        old_closes = {}
+        archive_coverage = dict(previous_cover)
+        previous_closes = previous / "regular_closes.json" if previous else None
+        month_closes = read_json(previous_closes) if previous_closes and previous_closes.exists() else {}
         earlier_month = month - timedelta(days=1)
         while earlier_month >= trading_day - timedelta(days=90):
-            rolling[:0] = restore(args.remote, earlier_month, path / "unused", news_only=True) or []
+            earlier = restore(args.remote, earlier_month, path / "unused", supplemental_only=True)
+            if earlier:
+                rolling[:0] = earlier["news"] or []
+                old_closes.update(earlier["regular_closes"] or {})
+                archive_coverage.update(earlier["news_coverage"] or {})
             earlier_month = earlier_month.replace(day=1) - timedelta(days=1)
         all_news = archive_news([*rolling, *previous_news], incoming)
         current = all_news[len(rolling):]
         end = datetime.now(timezone.utc)
         totals = counts(all_news, end)
-        is_delayed = args.mode in {"backup", "recovery"} or started.astimezone(CENTRAL).date() != trading_day
+        local = started.astimezone(CENTRAL)
+        is_delayed = (args.mode in {"backup", "recovery"} or local.date() != trading_day
+                      or local.hour * 60 + local.minute >= 21 * 60)
         timing = "delayed" if is_delayed else "as_collected"
         if args.mode == "manual_snapshot":
             timing = "manual"
+        recent_sessions = calendars.get_calendar("NYSE").schedule(
+            start_date=trading_day - timedelta(days=90), end_date=trading_day)
+        session_closes = [(str(day.date()), finish.to_pydatetime())
+                          for day, finish in recent_sessions["market_close"].items()]
+        if timing == "as_collected" and session_closes and started >= session_closes[-1][1]:
+            month_closes[trading_day.isoformat()] = {
+                symbol: (str(close), str(prior) if prior is not None else None)
+                for symbol, raw in stocks.items()
+                if (close := positive(number(raw.get("close")))) is not None
+                for prior in [positive(number(raw.get("close[1]")))]
+            }
+        returns = event_returns(all_news, end, old_closes | month_closes, session_closes)
         market = market_summary(stocks)
-        caps, coverage = create_stock_csv(path / "snapshot.csv", trading_day, snapshot, timing, stocks, news, totals, market)
+        caps, coverage = create_stock_csv(path / "snapshot.csv", trading_day, snapshot, timing, stocks, news, totals, market, returns)
         market["headlines"] = sorted([story for story in incoming if story["symbol"] in benchmark_symbols],
                                      key=lambda story: story["published"], reverse=True)[:3]
+        verified_days = {trading_day} | {
+            date.fromisoformat(run_id[:10]) for run_id, coverage in archive_coverage.items()
+            if re.match(r"^\d{4}-\d{2}-\d{2}", run_id) and coverage and
+            set(coverage.values()) <= {"headlines", "confirmed_no_news"}
+        }
+        history_sessions = {
+            str(window): sum(trading_day - timedelta(days=window) < checked <= trading_day for checked in verified_days)
+            for window in (7, 30, 60, 90)
+        }
         receipt = dict(snapshot_id=snapshot, trading_date=trading_day.isoformat(), started_at=started.isoformat(),
             finished_at=end.isoformat(), runtime_seconds=round((end-started).total_seconds()),
             ticker_count=len(tickers), cap_counts=dict(caps), news_coverage=dict(stats), news_articles=len(current),
             major_articles=sum(story["significance"] == "major" for story in current),
             news_history_earliest=min((story["published"] for story in [*rolling, *current]), default=None),
-            news_history_complete=False, news_http_stop=blocked, field_coverage=coverage, market=market,
+            news_history_complete=False, news_history_sessions=history_sessions, news_http_stop=blocked, field_coverage=coverage, market=market,
             unsupported_field_candidates=sorted(set(ADVANCED) - set(advanced)), discovery=universe["reviewed"],
             excluded=universe["excluded"])
         bundle = path / "bundle"
         manifest = prepare_month(path/"snapshot.csv", tickers, TYPES, bundle, previous)
         previous_cover[snapshot] = {symbol: news.get(symbol, {}).get("status", "incomplete_collection") for symbol in tickers}
-        for name, value in {"news.json":current, "news_coverage.json":previous_cover, "run.json":receipt}.items():
+        for name, value in {"news.json":current, "news_coverage.json":previous_cover, "regular_closes.json":month_closes, "run.json":receipt}.items():
             write_json(bundle / name, value)
-        manifest["supplemental"] = {name: file_hash(bundle/name) for name in ("news.json","news_coverage.json","run.json")}
+        manifest["supplemental"] = {name: file_hash(bundle/name) for name in ("news.json", "news_coverage.json", "regular_closes.json", "run.json")}
         write_json(bundle / "manifest.json", manifest)
         previous_revision = file_hash(previous / "manifest.json") if previous else None
         revision = publish(bundle, args.remote)

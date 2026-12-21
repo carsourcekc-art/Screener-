@@ -30,7 +30,7 @@ def publish(bundle, remote):
             if file_hash(bundle / name) != entry[f"{extension}_sha256"]:
                 raise ValueError(f"Checksum mismatch for {name}")
     supplemental = manifest.get("supplemental", {})
-    if set(supplemental) - {"news.json", "news_coverage.json", "run.json"}:
+    if set(supplemental) - {"news.json", "news_coverage.json", "regular_closes.json", "run.json"}:
         raise ValueError("Unexpected supplemental manifest entry")
     for name, checksum in supplemental.items():
         if file_hash(bundle / name) != checksum:

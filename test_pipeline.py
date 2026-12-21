@@ -7,7 +7,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from catalysts import archive_news, classify, counts
+from catalysts import archive_news, classify, counts, event_returns
 from run_daily import begin, remote_json
 
 
@@ -27,6 +27,56 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(len(archive), 2)
         self.assertEqual(counts(archive, as_of)["NYSE:A"]["catalyst_positive_7d"], 1)
         self.assertNotIn("NYSE:B", counts(archive, as_of))
+
+    def test_price_performance_requires_comparable_session_prices(self):
+        end = datetime(2026, 12, 10, 22, tzinfo=timezone.utc)
+        story = {"symbol":"NYSE:A", "significance":"major",
+                 "published":"2026-12-09T20:00:00+00:00", "first_seen":"2026-12-09T22:00:00+00:00"}
+        sessions = [(f"2026-12-{day:02}", datetime(2026, 12, day, 21, tzinfo=timezone.utc)) for day in (9, 10)]
+        closes = {"2026-12-09":{"NYSE:A":("20", "19")}, "2026-12-10":{"NYSE:A":("22", "20")}}
+        self.assertEqual(event_returns([story], end, closes, sessions), {"NYSE:A":10})
+        closes["2026-12-10"]["NYSE:A"] = ("11", "10")
+        self.assertEqual(event_returns([story], end, closes, sessions), {})
+        self.assertEqual(event_returns([story], end, {"2026-12-10": closes["2026-12-10"]}, sessions), {})
+
+    @unittest.skipUnless(shutil.which("rclone"), "rclone is required for the recovery test")
+    def test_partial_news_keeps_stock_checkpoint_for_backup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            remote = Path(temporary) / "daily"
+            remote.mkdir()
+            started = datetime(2026, 12, 18, 21, tzinfo=timezone.utc)
+            day = started.date()
+            month = day.replace(day=1)
+            run = day.isoformat()
+            receipt = f"{remote}/runs/{run}.json"
+            args = argparse.Namespace(remote=str(remote), mode="primary", summary=None)
+
+            def stocks(symbols, advanced, records, checkpoint):
+                if not records:
+                    records["NYSE:A"] = {"name":"A", "close":20, "market_cap_basic":16_000_000,
+                                         "observed_at":started.isoformat()}
+                    checkpoint("stocks", records)
+
+            def recoverable_news(symbols, records, checkpoint):
+                if not records:
+                    records["NYSE:A"] = {"status":"failed_request", "articles":[]}
+                    checkpoint("news", records)
+                    return "429"
+                records["NYSE:A"]["status"] = "confirmed_no_news"
+                checkpoint("news", records)
+                return None
+
+            with patch("run_daily.discover", return_value=(["NYSE:A"], 1, {})) as discovery, \
+                 patch("run_daily.probe_fields", return_value=[]), patch("run_daily.collect_stocks", side_effect=stocks), \
+                 patch("run_daily.collect_news", side_effect=recoverable_news), patch("run_daily.market_summary", return_value={}):
+                with self.assertRaisesRegex(RuntimeError, "requires recovery"):
+                    begin(args, started, day, month, run, receipt)
+                self.assertIsNone(remote_json(receipt))
+                self.assertIsNotNone(remote_json(f"{remote}/pending/{run}/stocks.json"))
+                args.mode = "backup"
+                begin(args, started, day, month, run, receipt)
+                self.assertEqual(discovery.call_count, 1)
+            self.assertEqual(remote_json(receipt)["news_coverage"], {"confirmed_no_news": 1})
 
     @unittest.skipUnless(shutil.which("rclone"), "rclone is required for the publishing test")
     def test_daily_backup_uses_verified_snapshot(self):

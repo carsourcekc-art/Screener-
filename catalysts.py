@@ -34,7 +34,7 @@ def archive_news(existing, incoming):
     by_symbol = {}
     for story in kept:
         by_symbol.setdefault(story["symbol"], []).append(story)
-    daily = Counter((s["symbol"], s["day"]) for s in kept if s["significance"] == "ordinary")
+    daily = Counter((s["symbol"], s["day"]) for s in kept if s["significance"] != "major")
     for story in sorted(incoming, key=lambda s: (priority(s["title"]), s["published"]), reverse=True):
         similar = by_symbol.setdefault(story["symbol"], [])
         numbers = re.findall(r"\b\d+(?:[.,]\d+)*%?", story["title"])
@@ -44,9 +44,9 @@ def archive_news(existing, incoming):
                 same_story(old, story)) for old in similar):
             continue
         key = (story["symbol"], story["day"])
-        if story["significance"] == "ordinary" and daily[key] >= 20:
+        if story["significance"] != "major" and daily[key] >= 20:
             continue
-        if story["significance"] == "ordinary":
+        if story["significance"] != "major":
             daily[key] += 1
         similar.append(story)
         kept.append(story)
@@ -68,3 +68,44 @@ def counts(archive, as_of):
             if as_of - timedelta(days=days) < published:
                 stock[f"catalyst_{direction}_{days}d"] += 1
     return totals
+
+
+def event_returns(archive, as_of, close_history, session_closes):
+    """Use regular closes with an unbroken, comparable previous close chain."""
+    from bisect import bisect_left
+    from decimal import Decimal, InvalidOperation
+
+    choices = {}
+    cutoff = as_of - timedelta(days=90)
+    for story in archive:
+        if story["significance"] != "major":
+            continue
+        published = datetime.fromisoformat(story["published"])
+        captured = datetime.fromisoformat(story["first_seen"])
+        if cutoff <= published <= as_of and captured <= as_of:
+            if story["symbol"] not in choices or published > choices[story["symbol"]]:
+                choices[story["symbol"]] = published
+
+    ends = [end for _, end in session_closes]
+    returns = {}
+    for symbol, event in choices.items():
+        start = bisect_left(ends, event)
+        if start == len(ends):
+            continue
+        first = last = None
+        try:
+            for day, _ in session_closes[start:]:
+                current, previous = close_history[day][symbol]
+                close = Decimal(current)
+                if close <= 0:
+                    break
+                if last is not None and abs(Decimal(previous) / last - 1) > Decimal("0.001"):
+                    break
+                first = first if first is not None else close
+                last = close
+            else:
+                if first is not None:
+                    returns[symbol] = 100 * (last / first - 1)
+        except (KeyError, TypeError, InvalidOperation):
+            continue
+    return returns
