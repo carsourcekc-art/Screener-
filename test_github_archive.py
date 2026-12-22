@@ -21,9 +21,9 @@ class ArchiveTest(unittest.TestCase):
             month = "2026_12"
             files = {}
             for group in CAP_GROUPS:
-                path = bundle / f"{month}_{group}.parquet"
+                path = bundle / f"{month}_{group}.csv"
                 path.write_bytes(f"test payload {group}".encode())
-                files[group] = {"parquet_sha256": file_hash(path)}
+                files[group] = {"csv_sha256": file_hash(path)}
             (bundle / "manifest.json").write_text(json.dumps({"month": month, "files": files}))
             uploads = {}
             release = {"url":"https://github.com/example/archive/releases/tag/test", "body":"", "assets":[]}

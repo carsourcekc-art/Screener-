@@ -14,7 +14,7 @@ from publish import publish
 
 
 TYPES = {
-    "trading_date": pa.string(),
+    "trade_date": pa.string(),
     "snapshot_id": pa.string(),
     "security_id": pa.string(),
     "collected_at": pa.string(),

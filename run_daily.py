@@ -23,21 +23,27 @@ from source import (ADVANCED, FIELDS, capitalization, checked_scan, collect_news
 
 TEXT = {"name", "description", "exchange", "sector", "industry", "type", "typespecs", "country"}
 LITE_ALIASES = {
-    "name": "ticker", "description": "company_name", "market_cap_basic": "market_cap",
+    "name": "ticker", "description": "company", "market_cap_basic": "market_cap",
+    "total_shares_outstanding_fundamental": "shares_outstanding",
+    "float_shares_outstanding": "float_shares", "Value.Traded": "dollar_volume",
+    "relative_volume_10d_calc": "relative_volume_10d", "revenue_fq": "quarter_revenue",
+    "gross_profit_fq": "quarter_gross_profit", "last_annual_eps": "annual_eps_diluted",
+    "ADX": "adx_14", "RSI": "rsi_14_wilder",
     "close[1]": "previous_close", "change|240": "performance_4_hours",
     "price_52_week_high": "high_52_week", "price_52_week_low": "low_52_week",
 }
-EXTRA = ["atr_percent", "average_daily_dollar_volume", "distance_from_52_week_high",
+EXTRA = ["atr_pct", "return_1d", "average_daily_dollar_volume", "distance_from_52_week_high",
          "cash_to_debt", "cash_runway_months", "relative_strength_qqq", "relative_strength_sector",
          "short_interest_change", "short_interest_report_date", "short_volume_ratio",
          "insider_purchase_value", "insider_sale_value", "insider_net_buying_value", "institutional_ownership_change",
          "shares_change_30d", "shares_change_90d", "shares_change_365d", "estimate_revision",
          "free_cash_flow_margin_quarterly", "price_performance_since_catalyst"]
 COUNT_FIELDS = tuple(f"catalyst_{direction}_{days}d" for days in (7, 30, 60, 90) for direction in ("positive", "negative"))
-TYPES = {name: pa.string() for name in ("trading_date", "snapshot_id", "security_id", "collected_at", "market_cap_category",
+TYPES = {name: pa.string() for name in ("trade_date", "snapshot_id", "security_id", "collected_at", "market_cap_category",
         "market_cap_quality", "capture_timing", "news_status", "type", "typespecs", "country", "is_primary")}
-TYPES.update({LITE_ALIASES.get(field, field): pa.string() if field in TEXT else pa.decimal128(34, 10) for field in FIELDS})
-TYPES.update({field: pa.decimal128(34, 10) for field in [*ADVANCED.values(), *EXTRA]})
+TYPES.update({LITE_ALIASES.get(field, field): pa.string() if field in TEXT else pa.decimal128(38, 10) for field in FIELDS})
+TYPES.update({field: pa.string() if field in {"isin", "share_class", "financial_currency"} else pa.decimal128(38, 10)
+              for field in [*ADVANCED.values(), *EXTRA]})
 TYPES.update({field: pa.int32() for field in COUNT_FIELDS})
 
 
@@ -98,7 +104,7 @@ def restore(remote, month, destination, supplemental_only=False):
         raise RuntimeError("Private Drive manifest did not match the publication pointer")
     manifest = read_json(destination / "manifest.json")
     for name, checksum in manifest["supplemental"].items():
-        if name not in {"news.json", "news_coverage.json", "regular_closes.json", "run.json"} or file_hash(destination / name) != checksum:
+        if name not in {"news.json", "news_coverage.json", "regular_closes.json", "run.json", "run_history.json"} or file_hash(destination / name) != checksum:
             raise RuntimeError("Private Drive supplemental files failed integrity verification")
     return destination
 
@@ -148,9 +154,13 @@ def value_for_csv(value, field_type):
         return ""
     if pa.types.is_integer(field_type):
         return int(parsed)
+    limit = field_type.precision - field_type.scale
+    if parsed and parsed.adjusted() >= limit:
+        return ""
     with localcontext() as context:
-        context.prec = 40
-        return format(parsed.quantize(Decimal("0.0000000001"), rounding=ROUND_HALF_EVEN), "f")
+        context.prec = field_type.precision + 2
+        value = parsed.quantize(Decimal("0.0000000001"), rounding=ROUND_HALF_EVEN)
+    return "" if value and value.adjusted() >= limit else format(value, "f")
 
 
 def metrics(row):
@@ -162,8 +172,10 @@ def metrics(row):
     atr = number(row.get("ATR"))
     fcf = number(row.get("free_cash_flow_fq"))
     revenue = positive(number(row.get("revenue_fq")))
+    previous = positive(number(row.get("close[1]")))
     return {
-        "atr_percent": 100 * atr / close if close and atr is not None else None,
+        "atr_pct": atr / close if close and atr is not None else None,
+        "return_1d": close / previous - 1 if close and previous else None,
         "average_daily_dollar_volume": close * volume if close and volume is not None else None,
         "distance_from_52_week_high": 100 * (close / high - 1) if close and high else None,
         "cash_to_debt": cash / debt if cash is not None and debt else None,
@@ -202,13 +214,18 @@ def create_stock_csv(path, trading_day, snapshot, timing, stocks, news, totals, 
                     values[price] = None
             news_status = news.get(symbol, {}).get("status", "incomplete_collection")
             values.update({field: totals.get(symbol, {}).get(field, 0) for field in COUNT_FIELDS})
-            values.update(trading_date=trading_day.isoformat(), snapshot_id=snapshot, security_id=symbol,
+            values.update(trade_date=trading_day.isoformat(), snapshot_id=snapshot, security_id=symbol,
                           collected_at=raw["observed_at"], market_cap_category=category, market_cap_quality=quality,
                           market_cap=amount, capture_timing=timing, news_status=news_status)
             prepared = {field: value_for_csv(values.get(field), kind) for field, kind in TYPES.items()}
             coverage.update(field for field, value in prepared.items() if value != "")
             writer.writerow(prepared)
     return caps, {field: coverage[field] for field in TYPES}
+
+
+def saved_snapshot(receipt, snapshot):
+    return bool(receipt and receipt.get("snapshot_id") == snapshot and
+                receipt.get("github_csv") and receipt.get("drive_verified"))
 
 
 def live_run(args):
@@ -229,7 +246,7 @@ def live_run(args):
         raise ValueError("Invalid run ID")
     done_path = joined(args.remote, f"runs/{snapshot}.json")
     previous_receipt = remote_json(done_path)
-    if previous_receipt and previous_receipt.get("github_parquet"):
+    if saved_snapshot(previous_receipt, snapshot):
         print(f"Verified run already saved for {snapshot}.")
         return
     begin(args, started, trading_day, month, snapshot, done_path)
@@ -242,8 +259,12 @@ def begin(args, started, trading_day, month, snapshot, done_path):
         state = Checkpoints(args.remote, path / "state", snapshot)
         previous = restore(args.remote, month, path / "previous")
         old_run = read_json(previous / "run.json") if previous else None
-        if old_run and old_run["snapshot_id"] == snapshot:
-            verified = publish_receipt(args, previous, old_run, done_path)
+        history_path = previous / "run_history.json" if previous else None
+        history = read_json(history_path) if history_path and history_path.is_file() else {}
+        if old_run:
+            history.setdefault(old_run["snapshot_id"], old_run)
+        if snapshot in history:
+            verified = publish_receipt(args, previous, history[snapshot], done_path)
             save_summary(args, verified)
             state.cleanup()
             return
@@ -260,7 +281,7 @@ def begin(args, started, trading_day, month, snapshot, done_path):
         stocks = state.read("stocks", {})
         advanced = state.read("validated_fields", None)
         if advanced is None:
-            advanced = probe_fields("NASDAQ:AAPL")
+            advanced = probe_fields()
             state.write("validated_fields", advanced)
         try:
             collect_stocks(tickers, advanced, stocks, state.write)
@@ -272,9 +293,11 @@ def begin(args, started, trading_day, month, snapshot, done_path):
         benchmark_symbols = ["AMEX:SPY", "NASDAQ:QQQ"]
         blocked = collect_news([*tickers, *benchmark_symbols], news, state.write)
         stats = Counter(news.get(symbol, {}).get("status", "incomplete_collection") for symbol in tickers)
-        if blocked or stats["failed_request"] or stats["incomplete_collection"]:
-            print(f"Incomplete news {dict(stats)}; provider status {blocked or 'request errors'}. Private checkpoints saved.")
-            raise RuntimeError("News collection requires recovery before publication")
+        if stats["incomplete_collection"] or (blocked and stats["failed_request"]):
+            print(f"Incomplete news {dict(stats)}; provider status {blocked or 'incomplete'}. Private checkpoints saved.")
+            raise RuntimeError("Broad news interruption requires recovery before publication")
+        if stats["failed_request"]:
+            print(f"Retaining stock records with {stats['failed_request']} isolated news failures after retry.", flush=True)
         if not any(positive(number(row.get("close"))) for row in stocks.values()):
             raise RuntimeError("TradingView returned no usable regular session prices")
         incoming = [story for value in news.values() for story in value["articles"]]
@@ -335,13 +358,16 @@ def begin(args, started, trading_day, month, snapshot, done_path):
             news_history_earliest=min((story["published"] for story in [*rolling, *current]), default=None),
             news_history_complete=False, news_history_sessions=history_sessions, news_http_stop=blocked, field_coverage=coverage, market=market,
             unsupported_field_candidates=sorted(set(ADVANCED) - set(advanced)), discovery=universe["reviewed"],
-            excluded=universe["excluded"])
+            excluded=universe["excluded"], status="complete_with_gaps" if stats["failed_request"] else "complete")
         bundle = path / "bundle"
         manifest = prepare_month(path/"snapshot.csv", tickers, TYPES, bundle, previous)
         previous_cover[snapshot] = {symbol: news.get(symbol, {}).get("status", "incomplete_collection") for symbol in tickers}
-        for name, value in {"news.json":current, "news_coverage.json":previous_cover, "regular_closes.json":month_closes, "run.json":receipt}.items():
+        history[snapshot] = receipt
+        supplement = {"news.json":current, "news_coverage.json":previous_cover,
+                      "regular_closes.json":month_closes, "run.json":receipt, "run_history.json":history}
+        for name, value in supplement.items():
             write_json(bundle / name, value)
-        manifest["supplemental"] = {name: file_hash(bundle/name) for name in ("news.json", "news_coverage.json", "regular_closes.json", "run.json")}
+        manifest["supplemental"] = {name: file_hash(bundle/name) for name in supplement}
         write_json(bundle / "manifest.json", manifest)
         previous_revision = file_hash(previous / "manifest.json") if previous else None
         revision = publish(bundle, args.remote)
@@ -354,8 +380,11 @@ def begin(args, started, trading_day, month, snapshot, done_path):
 
 def publish_receipt(args, bundle, receipt, remote_path):
     """Record success after both required destinations have verified."""
+    receipt = {**receipt, "drive_verified": True}
     if repo := getattr(args, "archive_repo", None):
-        receipt["github_parquet"] = archive_bundle(bundle, repo)
+        history_file = bundle / "run_history.json"
+        history = read_json(history_file) if history_file.exists() else {receipt["snapshot_id"]: receipt}
+        receipt["github_csv"] = archive_bundle(bundle, repo, summaries(history))
     verified = bundle.parent / "verified_run.json"
     write_json(verified, receipt)
     rclone("copyto", "--ignore-times", verified, remote_path)
@@ -364,14 +393,41 @@ def publish_receipt(args, bundle, receipt, remote_path):
     return receipt
 
 
+def summaries(history):
+    out = ["## Run history", "", "| Trading day | Collected UTC | Stocks | News | Duration in seconds |",
+           "| :--- | :--- | ---: | :--- | ---: |"]
+    for run in sorted(history.values(), key=lambda value: value["started_at"], reverse=True):
+        out.append(f"| {run['trading_date']} | {run['started_at']} | {run['ticker_count']} | "
+                   f"{run['news_coverage']} | {run['runtime_seconds']} |")
+    recent = max(history.values(), key=lambda value: value["started_at"])
+    out += ["", "### Latest capture", "",
+            f"* Market caps {recent['cap_counts']}",
+            f"* Headlines {recent['news_articles']} and major headlines {recent['major_articles']}",
+            f"* News history verified sessions by window {recent['news_history_sessions']}",
+            f"* Fields without data {', '.join(name for name,count in recent['field_coverage'].items() if not count) or 'None'}",
+            "* Google Drive CSV and Parquet validated",
+            "", "### Market summary", ""]
+    market = recent["market"]
+    for name, data in market.get("indexes", {}).items():
+        if data.get("change") is not None:
+            out.append(f"* {name} {data['change']:+.2f}%")
+    for label,key in [("Leading sectors","leading_sectors"),("Lagging sectors","lagging_sectors")]:
+        if market.get(key):
+            out.append(f"* {label} " + ", ".join(f"{name} {change:+.2f}%" for name,change in market[key]))
+    for story in market.get("headlines", []):
+        cleaned = story["title"].replace("[", "(").replace("]", ")").replace("\n"," ")
+        out.append(f"* {cleaned}")
+    return "\n".join(out)
+
+
 def save_summary(args, receipt):
     if args.summary:
         with args.summary.open("a", encoding="utf-8") as out:
             out.write(f"\n## TradingView {receipt['trading_date']}\n\n")
             out.write(f"Stocks {receipt['ticker_count']} | Runtime {receipt['runtime_seconds']} seconds | Private Drive verified\n\n")
             out.write(f"Market caps {receipt['cap_counts']} | News {receipt['news_coverage']}\n\n")
-            if receipt.get("github_parquet"):
-                out.write("Private GitHub Parquet verified.\n\n")
+            if receipt.get("github_csv"):
+                out.write("Private GitHub CSV verified. Parquet verified in private Google Drive.\n\n")
             blanks = sorted(field for field, count in receipt["field_coverage"].items() if count == 0)
             out.write(f"Empty fields ({len(blanks)}) {', '.join(blanks)}\n")
             if receipt.get("news_http_stop"):

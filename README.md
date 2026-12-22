@@ -1,23 +1,25 @@
 # Daily TradingView Screener
 
-## [Screener runs](https://github.com/carsourcekc-art/Screener-/actions)
+## [Run the screener or view progress](../../actions/workflows/daily.yml)
 
-Manual TradingView check, recovery, intentional extra snapshots, progress, and run history.
+## [Past runs, summaries, and downloads](RESULTS.md)
 
-## [Past results](RESULTS.md)
+GitHub Actions performs the primary collection at 8:30 PM Central and checks for recovery at 9:45 PM on days the NYSE is open. One run holds the publishing lock at a time. A backup skips collection when the trading date has a verified receipt for both private destinations. Runs started before 6 AM Central use the previous calendar date and retain actual collection timestamps. A manual snapshot gets its own ID.
 
-Private monthly CSV and Parquet downloads, one news archive per month, run summaries, and original weekly history.
+### Data and destinations
 
-## Operation
+The snapshot generates monthly Nano through Mid and Large through Mega CSVs, plus a separate unresolved category file. Python writes Parquet directly from those completed CSVs and verifies typed equality. Private Midwest Armory Google Drive stores the two formats and news archive. Private GitHub Releases retain the CSV files. One verified pointer per month selects a revision. Prior verified data is kept through any failed upload or incomplete collection.
 
-The automated schedule uses 8:30 PM and 9:45 PM Central on weekdays. Market holidays are skipped. The backup checks the verified Drive run receipt before collecting. A shared GitHub concurrency group serializes all publication jobs. A run started before 6 AM Central uses the previous calendar date.
+TradingView is the only source. Use the existing primary listing, U.S. issuer, security and industry exclusions, including qualifying OTC common stocks. Individual blanks and isolated headline failures are recorded. Broad interruptions keep private checkpoints for the backup. The stock CSV records coverage and never repeats headline text. The news archive stores dated source metadata and deduplicates headlines within and across months. Catalysts use saved news with a first observed cutoff and report the actual history available.
 
-TradingView is the source. The collector keeps the existing universe exclusions, includes qualifying OTC common shares, and follows the existing batch sizes for stocks and headlines. An HTTP access denial or rate limit stops the affected collection. A partial capture is recoverable through private Drive checkpoints. Successful runs append one daily snapshot to the canonical set and keep explicit manual snapshots independently.
+### Verification and activation
 
-The Python package writes stock CSV first, validates the Parquet conversion, uploads and verifies the full revision, and writes the current pointer last. It retains the active and previous verified revision after publication. Dates with identical retries keep the same snapshot ID. The unresolved cap records have their own file. Market cap boundaries are $50M, $300M, $2B, $10B, and $200B. Captures carry a market cap quality flag and retain the original time. The rolling news counts use previously collected archives and first capture times. Catalyst performance uses the first comparable regular close after the headline through the current close. Gaps or inconsistent previous closes leave the return blank.
+Run `python -m pip install -r requirements.txt` and `python -m unittest -v` on Python 3.12. A local smoke test is `python run_daily.py --smoke`.
 
-Use Python 3.12 with the dependencies in requirements.txt. Run unit tests with `python -m unittest -v`. Run a limited live check with `python run_daily.py --smoke`.
+The runner uses the configured `screener` Drive remote and four repository secrets. `SCREENER_DRIVE_RCLONE_CONFIG` and `SCREENER_DRIVE_ROOT_FOLDER` identify the private Midwest Armory destination. `SCREENER_ARCHIVE_REPO` and `SCREENER_ARCHIVE_GITHUB_TOKEN` identify a private GitHub archive and its credential with Contents write access. The archive rejects public repositories. Store credential values only through GitHub's secure settings.
 
-The production workflow requires a public code repository for free standard runners, a private rclone remote in `SCREENER_DRIVE_RCLONE_CONFIG`, and the private root folder ID in `SCREENER_DRIVE_ROOT_FOLDER`. Set `DAILY_SCREENER_ENABLED` to `true` after the unattended Drive test succeeds. The workflow keeps datasets and credentials out of the repository and Actions artifacts. A candidate field remains blank when it cannot be verified or calculated from reliable inputs.
+Run the manual storage check on the public code repository and confirm a runner can write and read both destinations. Then verify a full trading day capture and backup recovery under Actions. Enable the schedules with `DAILY_SCREENER_ENABLED=true` after that verification, then hand over from the previous screener at the next trading day.
 
-The monthly Parquet release requires `SCREENER_ARCHIVE_REPO` and a credential with contents write access to that private archive in `SCREENER_ARCHIVE_GITHUB_TOKEN`. The workflow rejects a public archive destination. It uses one release per month and verifies every Parquet download against the same manifest used for Google Drive. The daily completion receipt includes the verified release details and is saved only after both destinations verify.
+### Field mapping
+
+See [Field coverage and units](FIELDS.md).

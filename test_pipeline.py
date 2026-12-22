@@ -8,10 +8,55 @@ from pathlib import Path
 from unittest.mock import patch
 
 from catalysts import archive_news, classify, counts, event_returns
-from run_daily import begin, remote_json
+from run_daily import begin, remote_json, saved_snapshot
 
 
 class PipelineTest(unittest.TestCase):
+    def test_backup_requires_both_verified_destinations(self):
+        snapshot = "2026-12-18"
+        self.assertFalse(saved_snapshot({"snapshot_id":snapshot, "drive_verified":True}, snapshot))
+        self.assertFalse(saved_snapshot({"snapshot_id":snapshot, "github_csv":{"url":"private"}}, snapshot))
+        self.assertTrue(saved_snapshot({"snapshot_id":snapshot, "drive_verified":True,
+                                       "github_csv":{"url":"private"}}, snapshot))
+
+    @unittest.skipUnless(shutil.which("rclone"), "rclone required for the dual destination test")
+    def test_backup_retries_archive_without_recollecting_when_drive_saved(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            remote = Path(temporary)/"daily"
+            remote.mkdir()
+            started = datetime(2026, 12, 18, 23, tzinfo=timezone.utc)
+            day = started.date()
+            month = day.replace(day=1)
+            run = day.isoformat()
+            done = f"{remote}/runs/{run}.json"
+            args = argparse.Namespace(remote=str(remote), mode="primary", summary=None, archive_repo="owner/private")
+
+            def stocks(symbols, advanced, rows, checkpoint):
+                rows["NYSE:A"] = {"name":"A","close":20,"market_cap_basic":16_000_000,"observed_at":started.isoformat()}
+                checkpoint("stocks", rows)
+
+            def news(symbols, results, checkpoint):
+                results.update({symbol:{"status":"failed_request" if symbol=="NYSE:A" else "confirmed_no_news",
+                                        "articles":[]} for symbol in symbols})
+                checkpoint("news", results)
+                return None
+
+            with patch("run_daily.discover", return_value=(["NYSE:A"], 1, {})) as discovery, \
+                 patch("run_daily.probe_fields", return_value=[]), patch("run_daily.collect_stocks", side_effect=stocks) as collection, \
+                 patch("run_daily.collect_news", side_effect=news), patch("run_daily.market_summary", return_value={}), \
+                 patch("run_daily.archive_bundle", side_effect=[RuntimeError("archive unavailable"), {"url":"private"}]):
+                with self.assertRaisesRegex(RuntimeError, "archive unavailable"):
+                    begin(args, started, day, month, run, done)
+                self.assertIsNone(remote_json(done))
+                self.assertTrue((remote/"2026-12"/"current.json").is_file())
+                args.mode = "backup"
+                begin(args, started, day, month, run, done)
+                self.assertEqual(discovery.call_count, 1)
+                self.assertEqual(collection.call_count, 1)
+            receipt = remote_json(done)
+            self.assertTrue(saved_snapshot(receipt, run))
+            self.assertEqual(receipt["status"], "complete_with_gaps")
+
     def test_uncertain_catalysts_and_lookahead(self):
         as_of = datetime(2026, 12, 12, tzinfo=timezone.utc)
         title = "Company raises full year guidance"
@@ -27,6 +72,55 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(len(archive), 2)
         self.assertEqual(counts(archive, as_of)["NYSE:A"]["catalyst_positive_7d"], 1)
         self.assertNotIn("NYSE:B", counts(archive, as_of))
+
+    @unittest.skipUnless(shutil.which("rclone"), "rclone is required for cross month publishing")
+    def test_new_month_counts_prior_headlines_without_copying_them(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            from pyarrow import parquet
+
+            root = Path(temporary) / "daily"
+            root.mkdir()
+            args = argparse.Namespace(remote=str(root), mode="primary", summary=None)
+            old = datetime(2026, 11, 30, 22, tzinfo=timezone.utc)
+            new = datetime(2026, 12, 1, 22, tzinfo=timezone.utc)
+            ticker = "NYSE:A"
+            story = {"symbol":ticker, "source_id":"old", "title":"Company raises full year guidance",
+                     "day":"2026-11-30", "published":"2026-11-30T18:30:00+00:00",
+                     "first_seen":old.isoformat(), "category":"earnings", "significance":"major", "direction":"positive"}
+            class Clock(datetime):
+                instant = old
+
+                @classmethod
+                def now(cls, zone=None):
+                    return cls.instant.astimezone(zone) if zone else cls.instant.replace(tzinfo=None)
+
+            def stocks(symbols, advanced, records, checkpoint):
+                records[ticker] = {"name":"A","close":21,"close[1]":20,"market_cap_basic":16_000_000,
+                                   "observed_at":Clock.instant.isoformat()}
+                checkpoint("stocks", records)
+
+            def news(symbols, records, checkpoint):
+                records.update({s:{"status":"confirmed_no_news","articles":[]} for s in symbols})
+                if Clock.instant == old:
+                    records[ticker] = {"status":"headlines","articles":[story]}
+                checkpoint("news", records)
+                return None
+
+            with patch("run_daily.datetime", Clock), patch("run_daily.discover", return_value=([ticker],1,{})), \
+                 patch("run_daily.probe_fields", return_value=[]), patch("run_daily.collect_stocks", side_effect=stocks), \
+                 patch("run_daily.collect_news", side_effect=news), patch("run_daily.market_summary", return_value={}):
+                for capture in (old,new):
+                    Clock.instant = capture
+                    day = capture.date()
+                    run = day.isoformat()
+                    begin(args, capture, day, day.replace(day=1), run, f"{root}/runs/{run}.json")
+            december = root/"2026-12"
+            current = json.loads((december/"current.json").read_text())["revision"]
+            bundle = december/"revisions"/current
+            row = parquet.read_table(bundle/"2026_12_Nano_Mid.parquet").to_pylist()[0]
+            self.assertEqual(row["catalyst_positive_7d"], 1)
+            self.assertEqual(json.loads((bundle/"news.json").read_text()), [])
+            self.assertTrue((root/"2026-11"/"current.json").exists())
 
     def test_price_performance_requires_comparable_session_prices(self):
         end = datetime(2026, 12, 10, 22, tzinfo=timezone.utc)

@@ -4,23 +4,39 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-import time
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 
 from catalysts import classify
 from ticker_news import read_ticker
-from universe import DISCOVERY_COLUMNS, discover, exclusion, request_scan
+from universe import DISCOVERY_COLUMNS, ScanColumnMismatch, discover, exclusion, request_scan
 
 FIELDS = dict(line.split("=", 1) for line in Path(__file__).with_name("fields.txt").read_text().splitlines() if line)
 ADVANCED = {
-    "cash_f_operating_activities_fq": "operating_cash_flow_quarterly",
-    "free_cash_flow_fq": "free_cash_flow_quarterly",
-    "capital_expenditures_fq": "capital_expenditures_quarterly",
+    "cash_f_operating_activities_fq": "quarter_operating_cash_flow",
+    "free_cash_flow_fq": "quarter_free_cash_flow",
+    "capital_expenditures_fq": "quarter_capex",
     "short_interest": "short_interest_shares",
     "short_interest_pct_of_float": "short_interest_percent_float",
     "short_interest_days_to_cover": "days_to_cover",
     "institutional_ownership": "institutional_ownership",
     "insider_ownership": "insider_ownership",
+    "total_assets_fq": "quarter_assets",
+    "total_liabilities_fq": "quarter_liabilities",
+    "total_equity_fq": "quarter_equity",
+    "total_current_assets_fq": "quarter_current_assets",
+    "total_current_liabilities_fq": "quarter_current_liabilities",
+    "oper_income_fq": "quarter_operating_income",
+    "net_income_fq": "quarter_net_income",
+    "earnings_per_share_diluted_fq": "quarter_eps_diluted",
+    "earnings_per_share_basic_fq": "quarter_eps_basic",
+    "cash_f_investing_activities_fq": "quarter_investing_cash_flow",
+    "cash_f_financing_activities_fq": "quarter_financing_cash_flow",
+    "total_revenue_fy": "annual_revenue",
+    "cash_f_operating_activities_fy": "annual_operating_cash_flow",
+    "net_income_fy": "annual_net_income",
+    "isin": "isin",
+    "share_class": "share_class",
+    "fundamental_currency": "financial_currency",
 }
 
 INDEXES = {"AMEX:SPY":"SPY", "NASDAQ:QQQ":"QQQ", "AMEX:DIA":"DIA", "AMEX:IWM":"IWM", "CBOE:VIX":"VIX"}
@@ -37,63 +53,82 @@ def report(stage, done, total):
 
 
 def checked_scan(columns, symbols):
-    for attempt in range(3):
-        try:
-            _, records = request_scan(columns, symbols=symbols, count=len(symbols))
-            return records
-        except HTTPError as exc:
-            if exc.code not in {500, 502, 503, 504} or attempt == 2:
-                raise
-        except (URLError, TimeoutError):
-            if attempt == 2:
-                raise
-        time.sleep(2 ** attempt)
+    _, records = request_scan(columns, symbols=symbols, count=len(symbols))
+    return records
+
+
+def rejected(exc):
+    return isinstance(exc, ScanColumnMismatch) or isinstance(exc, HTTPError) and exc.code in {400, 422}
 
 
 def collect_stocks(symbols, advanced, records, checkpoint):
-    columns = list(dict.fromkeys([*FIELDS, *DISCOVERY_COLUMNS]))
+    core = list(dict.fromkeys([*DISCOVERY_COLUMNS, "name", "exchange", "close", "market_cap_basic"]))
+    columns = list(dict.fromkeys([*FIELDS, *core]))
     pending = [symbol for symbol in symbols if symbol not in records]
     changed = []
+    supported = list(advanced)
     for start in range(0, len(pending), 100):
         batch = pending[start:start + 100]
-        rows = checked_scan(columns, batch)
-        if set(rows) != set(batch):
-            rows.update(checked_scan(columns, list(set(batch) - set(rows))))
+        try:
+            rows = checked_scan(columns, batch)
+        except (HTTPError, ScanColumnMismatch) as exc:
+            if not rejected(exc) or columns == core:
+                raise
+            print("TradingView rejected optional stock fields. Preserving the core capture.", flush=True)
+            columns = core
+            rows = checked_scan(core, batch)
+        missing = [symbol for symbol in batch if symbol not in rows]
+        if missing:
+            rows.update(checked_scan(columns, missing))
         if set(rows) != set(batch):
             raise RuntimeError(f"Missing stock response for {len(set(batch) - set(rows))} eligible listings")
-        drift = [symbol for symbol, row in rows.items() if exclusion(symbol, row)]
+        identity = ("country", "type", "is_primary", "typespecs")
+        drift = [symbol for symbol, row in rows.items()
+                 if all(row.get(key) is not None for key in identity) and exclusion(symbol, row)]
         changed.extend(drift)
         for symbol in drift:
             rows.pop(symbol)
-        if advanced and rows:
-            enrichment = checked_scan(advanced, list(rows))
-            for symbol, row in enrichment.items():
-                rows[symbol].update(row)
+        if supported and rows:
+            try:
+                enrichment = checked_scan(supported, list(rows))
+            except (HTTPError, ScanColumnMismatch) as exc:
+                if not rejected(exc):
+                    raise
+                print("TradingView rejected experimental fields. Core stock data retained.", flush=True)
+                supported = []
+            else:
+                for symbol, row in enrichment.items():
+                    rows[symbol].update(row)
         stamp = datetime.now(timezone.utc).isoformat()
         for row in rows.values():
             row["observed_at"] = stamp
         records.update(rows)
-        checkpoint("stocks", records)
+        if (start + len(batch)) % 500 == 0 or start + len(batch) == len(pending):
+            checkpoint("stocks", records)
         report("Stock data", min(start + 100, len(pending)), len(pending))
     if changed:
         raise RuntimeError(f"Universe changed during collection for {len(changed)} listings; restart discovery.")
 
 
-def probe_fields(symbol):
+def probe_fields(symbols=("NASDAQ:AAPL", "NYSE:JPM", "NASDAQ:NVDA", "NYSE:IBM")):
+    if isinstance(symbols, str):
+        symbols = [symbols]
     supported = []
     for field in ADVANCED:
         try:
-            checked_scan([field], [symbol])
-            supported.append(field)
-        except HTTPError as exc:
-            if exc.code not in {400, 422}:
+            rows = checked_scan([field], list(symbols))
+        except (HTTPError, ScanColumnMismatch) as exc:
+            if not rejected(exc):
                 raise
+        else:
+            if any(row.get(field) not in (None, "") for row in rows.values()):
+                supported.append(field)
     return supported
 
 
 def collect_news(symbols, results, checkpoint):
     blocked = None
-    for index, workers in enumerate((12, 6)):
+    for index, workers in enumerate((12, 6, 3)):
         pending = [symbol for symbol in symbols if symbol not in results or
                    (index and results[symbol]["status"] == "failed_request")]
         with ThreadPoolExecutor(max_workers=workers) as pool:

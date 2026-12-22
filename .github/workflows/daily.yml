@@ -1,6 +1,11 @@
 name: Daily TradingView Screener
 
 on:
+  schedule:
+    - cron: '30 20 * * 1-5'
+      timezone: America/Chicago
+    - cron: '45 21 * * 1-5'
+      timezone: America/Chicago
   workflow_dispatch:
     inputs:
       mode:
@@ -9,6 +14,7 @@ on:
         default: smoke
         options:
           - smoke
+          - storage_check
           - recovery
           - manual_snapshot
 
@@ -16,12 +22,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: tradingview-daily-private-drive
+  group: tradingview-daily-private-destinations
   cancel-in-progress: false
+  queue: max
 
 jobs:
   daily:
-    if: github.event.repository.private == false
+    if: github.event.repository.private == false && (github.event_name == 'workflow_dispatch' || vars.DAILY_SCREENER_ENABLED == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 95
     steps:
@@ -38,19 +45,20 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y -qq rclone
           fi
-      - name: Verify monthly files and recovery
+      - name: Test the screener
+        if: github.event_name == 'workflow_dispatch'
         run: python -m unittest -v
       - name: Verify TradingView access
         if: inputs.mode == 'smoke'
         run: python run_daily.py --smoke
-      - name: Collect, validate, and save privately
+      - name: Verify destinations or run the screener
         if: inputs.mode != 'smoke'
         env:
           CONFIG: ${{ secrets.SCREENER_DRIVE_RCLONE_CONFIG }}
           ROOT_FOLDER: ${{ secrets.SCREENER_DRIVE_ROOT_FOLDER }}
           ARCHIVE_REPO: ${{ secrets.SCREENER_ARCHIVE_REPO }}
           GH_TOKEN: ${{ secrets.SCREENER_ARCHIVE_GITHUB_TOKEN }}
-          MODE: ${{ inputs.mode }}
+          MODE: ${{ inputs.mode || (github.event.schedule == '45 21 * * 1-5' && 'backup' || 'primary') }}
         run: |
           set -euo pipefail
           if [[ -z "$CONFIG" || -z "$ROOT_FOLDER" ]]; then
@@ -58,7 +66,7 @@ jobs:
             exit 1
           fi
           if [[ -z "$GH_TOKEN" || -z "$ARCHIVE_REPO" ]]; then
-            echo "::error::GitHub runner is missing the private Parquet archive configuration."
+            echo "::error::GitHub runner is missing the private GitHub CSV archive configuration."
             exit 1
           fi
           umask 077
@@ -68,5 +76,9 @@ jobs:
           unset CONFIG
           export RCLONE_CONFIG="$config"
           export RCLONE_DRIVE_ROOT_FOLDER_ID="$ROOT_FOLDER"
-          python run_daily.py --remote screener:daily --mode "$MODE" \
-            --archive-repo "$ARCHIVE_REPO" --run-id "$GITHUB_RUN_ID" --summary "$GITHUB_STEP_SUMMARY"
+          if [[ "$MODE" == storage_check ]]; then
+            python verify_storage.py --remote screener:daily --archive-repo "$ARCHIVE_REPO" --run-id "$GITHUB_RUN_ID"
+          else
+            python run_daily.py --remote screener:daily --mode "$MODE" \
+              --archive-repo "$ARCHIVE_REPO" --run-id "$GITHUB_RUN_ID" --summary "$GITHUB_STEP_SUMMARY"
+          fi

@@ -31,10 +31,11 @@ def read_ticker(symbol):
         return [{"symbol": symbol, "status": "request_error", "detail": str(exc.__cause__ or exc)}]
 
     cards = {}
-    for item in items:
-        title = (item.get("title") or "").strip()
-        path = item.get("storyPath") or ""
-        if not title or not path.startswith("/news/"):
+    for item in items or ():
+        if not isinstance(item, dict):
+            continue
+        title, path = item.get("title"), item.get("storyPath")
+        if not isinstance(title, str) or not title.strip() or not isinstance(path, str) or not path.startswith("/news/"):
             continue
         try:
             published = datetime.fromtimestamp(item.get("published"), timezone.utc)
@@ -43,7 +44,7 @@ def read_ticker(symbol):
         url = urljoin(BASE, path)
         publisher_url = item.get("publisherUrl") or item.get("link")
         publisher_url = publisher_url if isinstance(publisher_url, str) and urlsplit(publisher_url).scheme in {"http", "https"} else None
-        cards.setdefault(url, {"symbol": symbol, "status": "ok", "title": title, "url": url,
+        cards.setdefault(url, {"symbol": symbol, "status": "ok", "title": title.strip(), "url": url,
                                "published_at": published.isoformat(), "publisher": item.get("source"), "source_id": item.get("id"),
                                "publisher_url": publisher_url})
     if cards:

@@ -19,7 +19,7 @@ CAP_GROUPS = {
     "Large_Mega": {"large", "mega"},
     "Unresolved": {"", "unresolved"},
 }
-KEY_FIELDS = ("trading_date", "snapshot_id", "security_id")
+KEY_FIELDS = ("trade_date", "snapshot_id", "security_id")
 REQUIRED_FIELDS = (*KEY_FIELDS, "collected_at", "market_cap_category")
 CENTRAL = ZoneInfo("America/Chicago")
 
@@ -80,8 +80,8 @@ def read_month(path, month, types):
 
 
 def add_row(records, row, month, *, allow_replay):
-    session = date.fromisoformat(row["trading_date"])
-    if row["trading_date"] != session.isoformat() or session.strftime("%Y_%m") != month:
+    session = date.fromisoformat(row["trade_date"])
+    if row["trade_date"] != session.isoformat() or session.strftime("%Y_%m") != month:
         raise ValueError("Stock row has a trading date outside the target month")
     collected_at = datetime.fromisoformat(row["collected_at"])
     if collected_at.utcoffset() is None:
@@ -133,9 +133,9 @@ def prepare_month(snapshot, expected_ids, types, output, previous=None):
     incoming = list(read_rows(snapshot, list(types)))
     if not incoming:
         raise ValueError("The input snapshot is empty")
-    session = incoming[0]["trading_date"]
+    session = incoming[0]["trade_date"]
     snapshot_id = incoming[0]["snapshot_id"]
-    if any((row["trading_date"], row["snapshot_id"]) != (session, snapshot_id) for row in incoming):
+    if any((row["trade_date"], row["snapshot_id"]) != (session, snapshot_id) for row in incoming):
         raise ValueError("Input must have exactly one trading date and snapshot ID")
     received_ids = {row["security_id"] for row in incoming}
     if received_ids != expected_ids or len(received_ids) != len(incoming):

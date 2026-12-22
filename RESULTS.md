@@ -1,6 +1,7 @@
-# Past results
+# Past TradingView runs
 
-* [Original TradingView run history](https://github.com/carsourcekc-art/AI-Screener-/blob/main/weekly_tradingview/past_runs/README.md)
-* [Daily runs and summaries](https://github.com/carsourcekc-art/Screener-/actions/workflows/daily.yml)
+[Current and recent workflows](../../actions/workflows/daily.yml)
 
-In the configured private TradingView Screener Drive folder, open `daily` and the month. Read `current.json` for the active revision folder. Each revision includes both stock CSVs, the matching Parquet files, unresolved stocks, the consolidated news archive, and the run summary. The `runs` folder has dated receipts. Daily downloads appear after a verified GitHub upload.
+Monthly downloads and dated run summaries appear as private releases in the configured archive repository. The release links themselves are private. Private Midwest Armory Drive stores the matching Parquet and CSV files under the monthly folder selected by `current.json`.
+
+Each private run receipt records its actual capture time, trading date, cap category counts, headline coverage, catalyst window coverage, missing fields, runtime, and verified saves. The private release includes market indexes, leading and lagging sectors, and major market headlines. Earlier Excel runs remain in the original screener.

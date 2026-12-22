@@ -1,6 +1,8 @@
 """TradingView discovery and the agreed exclusions."""
 import json
 import re
+import time
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 URL = "https://scanner.tradingview.com/america/scan"
@@ -56,6 +58,10 @@ def exclusion(symbol, row):
     return EXCLUDED_INDUSTRIES.get((row["industry"] or "").casefold())
 
 
+class ScanColumnMismatch(ValueError):
+    """The response cannot safely be mapped to the requested fields."""
+
+
 def request_scan(columns, *, symbols=None, filters=None, offset=0, count=100):
     payload = {
         "columns": columns,
@@ -66,13 +72,25 @@ def request_scan(columns, *, symbols=None, filters=None, offset=0, count=100):
     if filters:
         payload["filter"] = filters
     request = Request(URL, json.dumps(payload).encode(), {"Content-Type": "application/json"})
-    with urlopen(request, timeout=20) as response:
-        data = json.load(response)
+    for attempt in range(3):
+        try:
+            with urlopen(request, timeout=20) as response:
+                data = json.load(response)
+            break
+        except HTTPError as exc:
+            if exc.code not in {408, 500, 502, 503, 504} or attempt == 2:
+                raise
+        except (URLError, TimeoutError, json.JSONDecodeError):
+            if attempt == 2:
+                raise
+        time.sleep(2 ** attempt)
     result = {}
     for entry in data["data"]:
         symbol = entry["s"]
         if symbol in result or (symbols is not None and symbol not in symbols):
             raise ValueError("TradingView returned an unexpected stock symbol.")
+        if len(columns) != len(entry["d"]):
+            raise ScanColumnMismatch("TradingView returned a different number of fields than requested.")
         result[symbol] = dict(zip(columns, entry["d"], strict=True))
     return int(data["totalCount"]), result
 

@@ -11,7 +11,7 @@ from monthly import CAP_GROUPS, file_hash
 
 
 def rclone(*args):
-    return subprocess.run(["rclone", *map(str, args)], check=True, capture_output=True)
+    return subprocess.run(["rclone", *map(str, args)], check=True, capture_output=True, timeout=700)
 
 
 def publish(bundle, remote):
@@ -30,7 +30,7 @@ def publish(bundle, remote):
             if file_hash(bundle / name) != entry[f"{extension}_sha256"]:
                 raise ValueError(f"Checksum mismatch for {name}")
     supplemental = manifest.get("supplemental", {})
-    if set(supplemental) - {"news.json", "news_coverage.json", "regular_closes.json", "run.json"}:
+    if set(supplemental) - {"news.json", "news_coverage.json", "regular_closes.json", "run.json", "run_history.json"}:
         raise ValueError("Unexpected supplemental manifest entry")
     for name, checksum in supplemental.items():
         if file_hash(bundle / name) != checksum:
