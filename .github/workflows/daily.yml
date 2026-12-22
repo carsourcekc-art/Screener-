@@ -1,11 +1,6 @@
 name: Daily TradingView Screener
 
 on:
-  schedule:
-    - cron: '30 20 * * 1-5'
-      timezone: America/Chicago
-    - cron: '45 21 * * 1-5'
-      timezone: America/Chicago
   workflow_dispatch:
     inputs:
       mode:
@@ -26,7 +21,7 @@ concurrency:
 
 jobs:
   daily:
-    if: github.event.repository.private == false && (github.event_name == 'workflow_dispatch' || vars.DAILY_SCREENER_ENABLED == 'true')
+    if: github.event.repository.private == false
     runs-on: ubuntu-latest
     timeout-minutes: 95
     steps:
@@ -55,7 +50,7 @@ jobs:
           ROOT_FOLDER: ${{ secrets.SCREENER_DRIVE_ROOT_FOLDER }}
           ARCHIVE_REPO: ${{ secrets.SCREENER_ARCHIVE_REPO }}
           GH_TOKEN: ${{ secrets.SCREENER_ARCHIVE_GITHUB_TOKEN }}
-          MODE: ${{ inputs.mode || (github.event.schedule == '45 21 * * 1-5' && 'backup' || 'primary') }}
+          MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           if [[ -z "$CONFIG" || -z "$ROOT_FOLDER" ]]; then
