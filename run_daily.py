@@ -380,11 +380,14 @@ def begin(args, started, trading_day, month, snapshot, done_path):
 
 def publish_receipt(args, bundle, receipt, remote_path):
     """Record success after both required destinations have verified."""
-    receipt = {**receipt, "drive_verified": True}
+    receipt = {**receipt, "drive_verified": not getattr(args, "github_native", False)}
     if repo := getattr(args, "archive_repo", None):
         history_file = bundle / "run_history.json"
         history = read_json(history_file) if history_file.exists() else {receipt["snapshot_id"]: receipt}
-        receipt["github_csv"] = archive_bundle(bundle, repo, summaries(history))
+        if getattr(args, "github_native", False):
+            receipt["github_csv"] = archive_bundle(bundle, repo, summaries(history, False), with_state=True)
+        else:
+            receipt["github_csv"] = archive_bundle(bundle, repo, summaries(history))
     verified = bundle.parent / "verified_run.json"
     write_json(verified, receipt)
     rclone("copyto", "--ignore-times", verified, remote_path)
@@ -393,7 +396,7 @@ def publish_receipt(args, bundle, receipt, remote_path):
     return receipt
 
 
-def summaries(history):
+def summaries(history, drive_verified=True):
     out = ["## Run history", "", "| Trading day | Collected UTC | Stocks | News | Duration in seconds |",
            "| :--- | :--- | ---: | :--- | ---: |"]
     for run in sorted(history.values(), key=lambda value: value["started_at"], reverse=True):
@@ -405,7 +408,7 @@ def summaries(history):
             f"* Headlines {recent['news_articles']} and major headlines {recent['major_articles']}",
             f"* News history verified sessions by window {recent['news_history_sessions']}",
             f"* Fields without data {', '.join(name for name,count in recent['field_coverage'].items() if not count) or 'None'}",
-            "* Google Drive CSV and Parquet validated",
+            "* Google Drive CSV and Parquet validated" if drive_verified else "* Google Drive publication not yet verified",
             "", "### Market summary", ""]
     market = recent["market"]
     for name, data in market.get("indexes", {}).items():
@@ -424,10 +427,11 @@ def save_summary(args, receipt):
     if args.summary:
         with args.summary.open("a", encoding="utf-8") as out:
             out.write(f"\n## TradingView {receipt['trading_date']}\n\n")
-            out.write(f"Stocks {receipt['ticker_count']} | Runtime {receipt['runtime_seconds']} seconds | Private Drive verified\n\n")
+            drive_status = "Private Drive verified" if receipt.get("drive_verified") else "Private Drive not verified"
+            out.write(f"Stocks {receipt['ticker_count']} | Runtime {receipt['runtime_seconds']} seconds | {drive_status}\n\n")
             out.write(f"Market caps {receipt['cap_counts']} | News {receipt['news_coverage']}\n\n")
             if receipt.get("github_csv"):
-                out.write("Private GitHub CSV verified. Parquet verified in private Google Drive.\n\n")
+                out.write("GitHub CSV verified.\n\n")
             blanks = sorted(field for field, count in receipt["field_coverage"].items() if count == 0)
             out.write(f"Empty fields ({len(blanks)}) {', '.join(blanks)}\n")
             if receipt.get("news_http_stop"):

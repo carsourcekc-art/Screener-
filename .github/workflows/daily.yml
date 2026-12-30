@@ -6,6 +6,9 @@ on:
       timezone: America/Chicago
     - cron: '7 22 * * 1-5'
       timezone: America/Chicago
+  push:
+    branches: [main]
+    paths: [".github/workflows/daily.yml"]
   workflow_dispatch:
     inputs:
       mode:
@@ -19,7 +22,9 @@ on:
           - manual_snapshot
 
 permissions:
-  contents: read
+  contents: write
+  actions: read
+  id-token: write
 
 concurrency:
   group: tradingview-daily-private-destinations
@@ -28,7 +33,7 @@ concurrency:
 
 jobs:
   daily:
-    if: github.event.repository.private == false && (github.event_name == 'workflow_dispatch' || vars.DAILY_SCREENER_ENABLED == 'true')
+    if: github.event.repository.private == false && (github.event_name == 'workflow_dispatch' || github.event_name == 'push' || vars.DAILY_SCREENER_ENABLED == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 95
     steps:
@@ -46,39 +51,41 @@ jobs:
             sudo apt-get install -y -qq rclone
           fi
       - name: Test the screener
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name != 'schedule'
         run: python -m unittest -v
       - name: Verify TradingView access
         if: inputs.mode == 'smoke'
         run: python run_daily.py --smoke
+      - name: Determine capture date
+        id: capture
+        run: python -c 'from datetime import datetime, timezone; from monthly import trading_date; print("date="+trading_date(datetime.now(timezone.utc)).isoformat())' >> "$GITHUB_OUTPUT"
       - name: Verify destinations or run the screener
         if: inputs.mode != 'smoke'
         env:
-          CONFIG: ${{ secrets.SCREENER_DRIVE_RCLONE_CONFIG }}
-          ROOT_FOLDER: ${{ secrets.SCREENER_DRIVE_ROOT_FOLDER }}
-          ARCHIVE_REPO: ${{ secrets.SCREENER_ARCHIVE_REPO }}
-          GH_TOKEN: ${{ secrets.SCREENER_ARCHIVE_GITHUB_TOKEN }}
-          MODE: ${{ inputs.mode || (github.event.schedule == '7 22 * * 1-5' && 'backup' || 'primary') }}
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ github.event_name == 'push' && 'storage_check' || inputs.mode || (github.event.schedule == '7 22 * * 1-5' && 'backup' || 'primary') }}
         run: |
           set -euo pipefail
-          if [[ -z "$CONFIG" || -z "$ROOT_FOLDER" ]]; then
-            echo "::error::GitHub runner is missing the private Drive configuration."
-            exit 1
-          fi
-          if [[ -z "$GH_TOKEN" || -z "$ARCHIVE_REPO" ]]; then
-            echo "::error::GitHub runner is missing the private GitHub CSV archive configuration."
-            exit 1
-          fi
-          umask 077
-          config=$(mktemp)
-          trap 'rm -f "$config"' EXIT
-          printf '%s\n' "$CONFIG" > "$config"
-          unset CONFIG
-          export RCLONE_CONFIG="$config"
-          export RCLONE_DRIVE_ROOT_FOLDER_ID="$ROOT_FOLDER"
           if [[ "$MODE" == storage_check ]]; then
-            python verify_storage.py --remote screener:daily --archive-repo "$ARCHIVE_REPO" --run-id "$GITHUB_RUN_ID"
+            python - <<'PY'
+          from pathlib import Path
+          from drive_oidc import Gateway
+          from archive_github import check_archive
+          import os
+          check_archive(os.environ["GITHUB_REPOSITORY"])
+          gateway = Gateway(Path("drive_oidc_endpoint.txt").read_text().strip())
+          if gateway.control("probe_write").get("verified") is not True:
+              raise SystemExit("Drive write and checksum verification failed.")
+          print("Drive write and checksum verification passed.")
+          PY
           else
-            python run_daily.py --remote screener:daily --mode "$MODE" \
-              --archive-repo "$ARCHIVE_REPO" --run-id "$GITHUB_RUN_ID" --summary "$GITHUB_STEP_SUMMARY"
+            python github_native.py --root "$RUNNER_TEMP/daily" --mode "$MODE" --drive "$(cat drive_oidc_endpoint.txt)"
           fi
+      - name: Retain incomplete collection checkpoint
+        if: failure() && github.event_name != 'push' && inputs.mode != 'storage_check' && inputs.mode != 'smoke'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tradingview-recovery-${{ steps.capture.outputs.date }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/daily/pending/
+          retention-days: 1
+          if-no-files-found: ignore
