@@ -30,7 +30,8 @@ concurrency:
 
 jobs:
   daily:
-    if: github.event.repository.private == false && (github.event_name == 'workflow_dispatch' || vars.DAILY_SCREENER_ENABLED == 'true')
+    # Temporary pause: scheduled execution only. Remove the last condition to restore.
+    if: github.event.repository.private == false && (github.event_name == 'workflow_dispatch' || vars.DAILY_SCREENER_ENABLED == 'true') && github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 95
     steps:
