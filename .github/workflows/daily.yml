@@ -76,7 +76,7 @@ jobs:
           gateway = Gateway(Path("drive_oidc_endpoint.txt").read_text().strip())
           if gateway.control("probe_write").get("verified") is not True:
               raise SystemExit("Drive write and checksum verification failed.")
-          print("Drive write and checksum verification passed.")
+          print("Drive write and checksum verification passed for the standalone screener.")
           PY
           else
             python github_native.py --root "$RUNNER_TEMP/daily" --mode "$MODE" --drive "$(cat drive_oidc_endpoint.txt)"
