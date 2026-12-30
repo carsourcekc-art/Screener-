@@ -49,6 +49,7 @@ jobs:
           if response.status_code != 200:
               raise SystemExit(f"Gateway probe returned HTTP {response.status_code}.")
           result = response.json()
+          print({key: result.get(key) for key in ("ok", "verified", "error", "message", "reason") if key in result})
           if not result.get("ok") or result.get("verified") is not True:
               raise SystemExit("Gateway did not verify Drive access for this repository.")
           print("GITHUB_OIDC_AND_PRIVATE_DRIVE_ROOT_READ_VERIFIED")
