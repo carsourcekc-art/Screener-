@@ -1,6 +1,7 @@
 """TradingView collection using the existing stock and news adapters."""
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+import random
+import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -126,44 +127,119 @@ def probe_fields(symbols=("NASDAQ:AAPL", "NYSE:JPM", "NASDAQ:NVDA", "NYSE:IBM"))
     return supported
 
 
+NEWS_INTERVAL = 0.75
+NEWS_MAX_INTERVAL = 4.0
+NEWS_MAX_RETRIES = 3
+NEWS_BUDGET = 65 * 60
+NEWS_RETRYABLE = {"408", "429", "500", "502", "503", "504"}
+NEWS_COMPLETE = {"headlines", "confirmed_no_news"}
+
+
 def collect_news(symbols, results, checkpoint):
-    blocked = None
-    for index, workers in enumerate((12, 6, 3)):
-        pending = [symbol for symbol in symbols if symbol not in results or
-                   (index and results[symbol]["status"] == "failed_request")]
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for offset in range(0, len(pending), workers):
-                group = pending[offset:offset + workers]
-                for symbol, items in zip(group, pool.map(read_ticker, group), strict=True):
-                    seen = datetime.now(timezone.utc)
-                    status = items[0]["status"]
-                    articles = []
-                    for item in items:
-                        if item["status"] != "ok":
-                            continue
-                        published = datetime.fromisoformat(item["published_at"])
-                        if published > seen:
-                            continue
-                        category, significance, direction = classify(item["title"])
-                        exchange, ticker = symbol.split(":", 1)
-                        articles.append(dict(symbol=symbol, ticker=ticker, exchange=exchange,
-                            title=item["title"], publisher=item.get("publisher") or "",
-                            url=item.get("publisher_url") or item["url"], source_url=item["url"],
-                            source_id=item.get("source_id") or item["url"].rstrip("/"), published=published.isoformat(),
-                            first_seen=seen.isoformat(), day=published.date().isoformat(),
-                            category=category, significance=significance, direction=direction))
-                    if status == "http_error" and items[0].get("detail") in {"401", "403", "429"}:
-                        blocked = items[0]["detail"]
-                    results[symbol] = {
-                        "status": ("headlines" if articles else "confirmed_no_news" if
-                                   status == "no_complete_cards" else "failed_request"),
-                        "articles": articles,
-                    }
-                if (offset + len(group)) % 120 == 0 or offset + len(group) == len(pending) or blocked:
-                    checkpoint("news", results)
-                    report("News", len(results), len(symbols))
-                if blocked:
-                    return blocked
+    """Pace requests globally; preserve successful same-session results on recovery."""
+    deadline = time.monotonic() + NEWS_BUDGET
+    interval = NEWS_INTERVAL
+    next_request = time.monotonic()
+    successful = consecutive_failures = processed = 0
+    last_checkpoint = time.monotonic()
+    pending = [symbol for symbol in symbols
+               if results.get(symbol, {}).get("status") not in NEWS_COMPLETE]
+
+    # Respect a provider cooldown even when a scheduled backup starts a new runner.
+    not_before = max((results.get(symbol, {}).get("retry_not_before", 0)
+                      for symbol in pending), default=0)
+    next_request += max(0, not_before - time.time())
+    if not_before > time.time():
+        interval = min(NEWS_MAX_INTERVAL, NEWS_INTERVAL * 2)
+
+    def save():
+        nonlocal last_checkpoint
+        checkpoint("news", results)
+        last_checkpoint = time.monotonic()
+
+    def stop(reason):
+        save()
+        print(f"News deferred: {reason}; {sum(results.get(s, {}).get('status') in NEWS_COMPLETE for s in symbols)}/{len(symbols)} complete", flush=True)
+        return reason
+
+    for symbol in pending:
+        for attempt in range(NEWS_MAX_RETRIES + 1):
+            wait = max(0, next_request - time.monotonic())
+            if time.monotonic() + wait + 10 >= deadline:
+                return stop("news_budget")
+            if wait:
+                time.sleep(wait)
+            requested_at = time.monotonic()
+            items = read_ticker(symbol)
+            next_request = requested_at + interval
+            seen = datetime.now(timezone.utc)
+            status = items[0]["status"]
+            detail = items[0].get("detail", "") if status == "http_error" else status
+            articles = []
+            for item in items:
+                if item["status"] != "ok":
+                    continue
+                published = datetime.fromisoformat(item["published_at"])
+                if published > seen:
+                    continue
+                category, significance, direction = classify(item["title"])
+                exchange, ticker = symbol.split(":", 1)
+                articles.append(dict(symbol=symbol, ticker=ticker, exchange=exchange,
+                    title=item["title"], publisher=item.get("publisher") or "",
+                    url=item.get("publisher_url") or item["url"], source_url=item["url"],
+                    source_id=item.get("source_id") or item["url"].rstrip("/"), published=published.isoformat(),
+                    first_seen=seen.isoformat(), day=published.date().isoformat(),
+                    category=category, significance=significance, direction=direction))
+            result = results[symbol] = {
+                "status": ("headlines" if articles else "confirmed_no_news" if
+                           status == "no_complete_cards" else "failed_request"),
+                "articles": articles,
+            }
+            if result["status"] in NEWS_COMPLETE:
+                consecutive_failures = 0
+                successful += 1
+                if successful >= 100:
+                    interval = max(NEWS_INTERVAL, interval * 0.8)
+                    successful = 0
+                break
+
+            successful = 0
+            if detail in {"401", "403"}:
+                print(f"News {symbol}: HTTP {detail}; not retrying access denial", flush=True)
+                return stop(detail)
+            retryable = detail in NEWS_RETRYABLE or (status == "request_error" and items[0].get("retryable", True))
+            if retryable:
+                interval = min(NEWS_MAX_INTERVAL, interval * 2)
+                # Rate limits deserve a longer cooldown than isolated transport errors.
+                base = 30 if detail == "429" else 2
+                delay = base * 2 ** attempt + random.uniform(0, base)
+                retry_after = items[0].get("retry_after")
+                if retry_after is not None:
+                    delay = max(delay, retry_after)
+                next_request = max(next_request, time.monotonic() + delay)
+                # Persist the cooldown BEFORE sleeping, including the last failed retry.
+                if detail == "429" or retry_after is not None:
+                    result["retry_not_before"] = time.time() + delay
+                    save()
+                if attempt < NEWS_MAX_RETRIES:
+                    print(f"News {symbol}: {detail}; retry {attempt + 1}/{NEWS_MAX_RETRIES} in {delay:.1f}s (pace {interval:.2f}s)", flush=True)
+                    continue
+                print(f"News {symbol}: {detail}; retries exhausted", flush=True)
+                if detail == "429" or retry_after is not None:
+                    return stop(detail)
+                consecutive_failures += 1
+                if consecutive_failures >= 3:
+                    return stop("news_provider_unavailable")
+            else:
+                consecutive_failures = 0
+            break
+        processed += 1
+        if processed % 60 == 0 or time.monotonic() - last_checkpoint >= 60:
+            save()
+            report("News", sum(results.get(s, {}).get("status") in NEWS_COMPLETE for s in symbols), len(symbols))
+    if pending:
+        save()
+        report("News", sum(results.get(s, {}).get("status") in NEWS_COMPLETE for s in symbols), len(symbols))
     return None
 
 

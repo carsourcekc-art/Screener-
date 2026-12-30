@@ -2,6 +2,8 @@
 
 from datetime import datetime, timezone
 from functools import lru_cache
+from email.utils import parsedate_to_datetime
+from math import isfinite
 from urllib.parse import urljoin, urlsplit
 
 from requests.exceptions import HTTPError, RequestException
@@ -18,17 +20,42 @@ def news_client():
     return client
 
 
+def retry_after_seconds(value, now=None):
+    """Accept both HTTP Retry-After forms without shortening the server's wait."""
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except (ValueError, TypeError):
+        try:
+            when = parsedate_to_datetime(value)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            seconds = (when - (now or datetime.now(timezone.utc))).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return max(0.0, seconds) if isfinite(seconds) else None
+
+
+def error_item(symbol, exc):
+    error = exc
+    # The installed library wraps some HTTP and transport exceptions.
+    while error is not None:
+        if isinstance(error, HTTPError) and error.response is not None:
+            return {"symbol": symbol, "status": "http_error",
+                    "detail": str(error.response.status_code),
+                    "retry_after": retry_after_seconds(error.response.headers.get("Retry-After"))}
+        error = error.__cause__
+    return {"symbol": symbol, "status": "request_error", "detail": str(exc.__cause__ or exc),
+            "retryable": not isinstance(exc, ValueError)}
+
+
 def read_ticker(symbol):
     exchange, ticker = symbol.split(":", 1)
     try:
         items = news_client().scrape_headlines(symbol=ticker, exchange=exchange)
-    except (HTTPError, ValueError) as exc:
-        error = exc if isinstance(exc, HTTPError) else exc.__cause__
-        if isinstance(error, HTTPError) and error.response is not None:
-            return [{"symbol": symbol, "status": "http_error", "detail": str(error.response.status_code)}]
-        return [{"symbol": symbol, "status": "request_error", "detail": str(exc)}]
-    except (RequestException, RuntimeError) as exc:
-        return [{"symbol": symbol, "status": "request_error", "detail": str(exc.__cause__ or exc)}]
+    except (RequestException, ValueError, RuntimeError) as exc:
+        return [error_item(symbol, exc)]
 
     cards = {}
     for item in items or ():
@@ -50,5 +77,6 @@ def read_ticker(symbol):
     if cards:
         return list(cards.values())
     if items:
-        return [{"symbol": symbol, "status": "request_error", "detail": "No usable headline metadata"}]
+        return [{"symbol": symbol, "status": "request_error", "detail": "No usable headline metadata", "retryable": False}]
     return [{"symbol": symbol, "status": "no_complete_cards"}]
+
