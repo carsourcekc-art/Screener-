@@ -14,7 +14,7 @@ on:
       mode:
         description: Run type
         type: choice
-        default: smoke
+        default: recovery
         options:
           - smoke
           - storage_check
@@ -63,7 +63,7 @@ jobs:
         if: inputs.mode != 'smoke'
         env:
           GH_TOKEN: ${{ github.token }}
-          MODE: ${{ github.event_name == 'push' && 'storage_check' || inputs.mode || (github.event.schedule == '7 22 * * 1-5' && 'backup' || 'primary') }}
+          MODE: ${{ github.event_name == 'push' && 'recovery' || inputs.mode || (github.event.schedule == '7 22 * * 1-5' && 'backup' || 'primary') }}
         run: |
           set -euo pipefail
           if [[ "$MODE" == storage_check ]]; then
@@ -82,7 +82,7 @@ jobs:
             python github_native.py --root "$RUNNER_TEMP/daily" --mode "$MODE" --drive "$(cat drive_oidc_endpoint.txt)"
           fi
       - name: Retain incomplete collection checkpoint
-        if: failure() && github.event_name != 'push' && inputs.mode != 'storage_check' && inputs.mode != 'smoke'
+        if: failure() && inputs.mode != 'storage_check' && inputs.mode != 'smoke'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: tradingview-recovery-${{ steps.capture.outputs.date }}-${{ github.run_id }}-${{ github.run_attempt }}
