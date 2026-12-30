@@ -6,6 +6,9 @@ on:
       timezone: America/Chicago
     - cron: '7 22 * * 1-5'
       timezone: America/Chicago
+    # Temporary one-time automatic recovery test. Remove after December 30.
+    - cron: '59 1 30 12 *'
+      timezone: America/Chicago
   workflow_dispatch:
     inputs:
       mode:
@@ -60,9 +63,17 @@ jobs:
         if: inputs.mode != 'smoke'
         env:
           GH_TOKEN: ${{ github.token }}
-          MODE: ${{ inputs.mode || (github.event.schedule == '7 22 * * 1-5' && 'backup' || 'primary') }}
+          TEST_CRON: ${{ github.event.schedule }}
+          MODE: ${{ inputs.mode || ((github.event.schedule == '7 22 * * 1-5' || github.event.schedule == '59 1 30 12 *') && 'backup' || 'primary') }}
         run: |
           set -euo pipefail
+          if [[ "$TEST_CRON" == '59 1 30 12 *' ]]; then
+            if [[ "$(TZ=America/Chicago date +%F)" != 2026-12-30 || "${{ steps.capture.outputs.date }}" != 2026-12-29 ]]; then
+              echo 'One-time automatic recovery test expired; no collection.'
+              exit 0
+            fi
+            echo 'One-time scheduled recovery test for December 29.'
+          fi
           if [[ "$MODE" == storage_check ]]; then
             python - <<'PY'
           from pathlib import Path
