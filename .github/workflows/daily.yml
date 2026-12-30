@@ -6,9 +6,6 @@ on:
       timezone: America/Chicago
     - cron: '7 22 * * 1-5'
       timezone: America/Chicago
-  push:
-    branches: [main]
-    paths: [".github/workflows/daily.yml"]
   workflow_dispatch:
     inputs:
       mode:
@@ -33,7 +30,7 @@ concurrency:
 
 jobs:
   daily:
-    if: github.event.repository.private == false && (github.event_name == 'workflow_dispatch' || github.event_name == 'push' || vars.DAILY_SCREENER_ENABLED == 'true')
+    if: github.event.repository.private == false && (github.event_name == 'workflow_dispatch' || vars.DAILY_SCREENER_ENABLED == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 95
     steps:
@@ -63,7 +60,7 @@ jobs:
         if: inputs.mode != 'smoke'
         env:
           GH_TOKEN: ${{ github.token }}
-          MODE: ${{ github.event_name == 'push' && 'recovery' || inputs.mode || (github.event.schedule == '7 22 * * 1-5' && 'backup' || 'primary') }}
+          MODE: ${{ inputs.mode || (github.event.schedule == '7 22 * * 1-5' && 'backup' || 'primary') }}
         run: |
           set -euo pipefail
           if [[ "$MODE" == storage_check ]]; then
